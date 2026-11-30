@@ -319,7 +319,7 @@ func (d *Deps) resolveApply(o Options) (t target, ok bool, err error) {
 
 // errNeedVersion is the usage error of a run with no terminal and no --version / --chart-dir.
 func errNeedVersion() error {
-	return ui.Usage(fmt.Errorf("no terminal to choose on: %w (pass --version or --chart-dir)", ui.ErrNoTerminal))
+	return ui.Usage(fmt.Errorf("cannot choose a version: %w (pass --version or --chart-dir)", ui.ErrNoTerminal))
 }
 
 func (d *Deps) localTarget(dir string, strict bool) (target, bool, error) {

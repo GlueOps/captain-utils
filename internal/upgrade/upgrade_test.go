@@ -163,6 +163,10 @@ func TestPlatformNoTerminalNeedsFlags(t *testing.T) {
 	if !errors.Is(err, ui.ErrNoTerminal) || !errors.Is(err, ui.ErrUsage) || !strings.Contains(err.Error(), "--version") || len(h.helm.calls) != 0 {
 		t.Fatalf("no --version without a terminal is a usage error that changes nothing: %v %v", err, h.helm.calls)
 	}
+	// regression: the message said "no terminal to choose on: no terminal to ask on"
+	if want := "cannot choose a version: no terminal to ask on (pass --version or --chart-dir)"; err.Error() != want {
+		t.Fatalf("got %q, want %q", err, want)
+	}
 	// with --version and no --yes: a usage error at the confirm, after the diff
 	err = Platform(context.Background(), h.d, PlatformOptions{Version: "v0.85.0"}, h.out)
 	if !errors.Is(err, ui.ErrNoTerminal) || !errors.Is(err, ui.ErrUsage) || !strings.Contains(err.Error(), "--yes") {
@@ -300,7 +304,7 @@ func TestArgocdNoTerminalNeedsVersion(t *testing.T) {
 	h := newHarness(t, nil)
 	h.d.Prompt = noTTY{&ui.Script{}}
 	err := Argocd(context.Background(), h.d, ArgocdOptions{}, h.out)
-	if !errors.Is(err, ui.ErrUsage) || !strings.Contains(err.Error(), "--version") || len(h.helm.calls) != 0 {
+	if !errors.Is(err, ui.ErrUsage) || !errors.Is(err, ui.ErrNoTerminal) || err.Error() != "cannot choose a version: no terminal to ask on (pass --version)" || len(h.helm.calls) != 0 {
 		t.Fatalf("%v %v", err, h.helm.calls)
 	}
 	h.d.Yes = true

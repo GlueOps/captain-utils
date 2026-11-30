@@ -45,7 +45,7 @@ func Platform(ctx context.Context, d *Deps, o PlatformOptions, out io.Writer) er
 	version := o.Version
 	if version == "" {
 		if !d.Prompt.Interactive() {
-			return errNeedFlag("choose", "--version or --chart-dir")
+			return errNeedFlag("choose a version", "--version or --chart-dir")
 		}
 		pins, err := d.Repo.GlueOpsVersions()
 		if err != nil {
@@ -96,7 +96,7 @@ func platformCustom(ctx context.Context, d *Deps, dir, overrides string, diffOnl
 	d.P.Alert("⚠️  custom installs an UNRELEASED chart on this cluster. The VERSIONS/glueops.yaml pin will no longer describe what is running, and show_diff_table will usually NOT show it (feature branches keep main's Chart.yaml version) — 'helm history %s -n %s' is the only record. Re-run glueops-platform with the pinned version to get back.", PlatformRelease, PlatformNamespace)
 	if dir == "" {
 		if !d.Prompt.Interactive() {
-			return errNeedFlag("ask for the chart directory", "--chart-dir")
+			return errNeedFlag("choose the chart directory", "--chart-dir")
 		}
 		var err error
 		dir, err = d.Prompt.Path("Local chart directory — a checkout of GlueOps/platform-helm-chart-platform (Tab completes, empty = back):", d.PathPrefill)

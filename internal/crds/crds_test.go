@@ -477,7 +477,7 @@ func TestWithoutTerminalApplyAndCheckNeedAnExplicitVersion(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newHarness(t, nil, false)
 			err := run(h)
-			if !errors.Is(err, ui.ErrUsage) || !strings.Contains(err.Error(), "pass --version or --chart-dir") {
+			if !errors.Is(err, ui.ErrUsage) || !errors.Is(err, ui.ErrNoTerminal) || err.Error() != "cannot choose a version: no terminal to ask on (pass --version or --chart-dir)" {
 				t.Fatalf("%v", err)
 			}
 			if len(h.src.calls) != 0 || len(h.cl.calls) != 0 {

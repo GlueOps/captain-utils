@@ -29,7 +29,7 @@ func Argocd(ctx context.Context, d *Deps, o ArgocdOptions, out io.Writer) error 
 	version := o.Version
 	if version == "" {
 		if !d.Prompt.Interactive() {
-			return errNeedFlag("choose", "--version")
+			return errNeedFlag("choose a version", "--version")
 		}
 		pins, err := d.Repo.GlueOpsVersions()
 		if err != nil {

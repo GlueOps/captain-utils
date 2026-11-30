@@ -53,7 +53,7 @@ type Deps struct {
 // errNeedFlag is returned when a flow needs a choice and has no terminal to ask on: the
 // command line has to make it, so it is a usage error.
 func errNeedFlag(what, flag string) error {
-	return ui.Usage(fmt.Errorf("no terminal to %s on: %w (pass %s)", what, ui.ErrNoTerminal, flag))
+	return ui.Usage(fmt.Errorf("cannot %s: %w (pass %s)", what, ui.ErrNoTerminal, flag))
 }
 
 // confirm asks title; only the --yes flag answers for the operator (see ui.Confirm).
