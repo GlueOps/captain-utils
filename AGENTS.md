@@ -13,11 +13,14 @@ the phase table.
   through a child `App`, so the menu cannot drift from the commands; `app_chart_preflight` is the
   one exec.
 - `internal/captain`: reads the captain repo (VERSIONS pins, paths). Never writes.
-- `internal/kube`: client-go reads; Helm releases are read from Helm's own Secrets.
+- `internal/kube`: client-go: reads (Helm releases from Helm's own Secrets, Deployments, pods), and
+  the few writes: server-side apply and metadata patches of CRDs (for `crds`), and the `aws-node`
+  DaemonSet delete (for calico).
 - `internal/aws`: line-based main.tf edits (golden files in `testdata/`), tfstate reader.
 - `internal/versions`: the current-vs-planned rows.
 - `internal/ui`: output and prompts. Data to stdout, status to stderr; colour only on a terminal.
-  `Prompter` (huh forms, bubbles pager) with `Script` for tests.
+  `Prompter` (huh forms, bubbles pager) with `Script` for tests. `ui.Confirm` is the one confirm path
+  every mutating flow uses (it honours `--yes` and fails fast without a terminal).
 - `internal/helmx`: Helm SDK: repo update/add, the helm-diff-equivalent diff, `upgrade --install`.
 - `internal/upgrade`: the platform / argocd / calico flows, behind interfaces (`Helm`, `Kube`) so
   tests script them; tests are named after the bash scenarios they replace.
@@ -40,8 +43,9 @@ There is no dev mode: no `--env`, no dev menu. Everything runs the way productio
   files in the captain repo print a diff and support `--dry-run`.
 - VERSIONS files are read with yaml.v3 into strings so `1.30` stays `1.30`.
 - Exit codes: 0 done or nothing to do, 1 failed (`crds check`: drift), 2 usage error (anything
-  cobra rejects before a command runs, or `ui.ErrUsage`), 3 declined (`ui.ErrDeclined`). Flows
-  return those two sentinels; `Execute` maps them.
+  cobra rejects before a command runs, or `ui.ErrUsage`), 3 declined (`ui.ErrDeclined`), 130
+  interrupted (Ctrl-C or SIGTERM: an error wrapping `context.Canceled`). Flows return those
+  sentinels; `Execute` maps them.
 - Only the explicit `--yes` / `-y` flag approves a confirmation: no environment variable
   (`CAPTAIN_UTILS_YES`, `CRDS_AUTO_CONFIRM`) may.
 - CI: gofmt, `go mod tidy` diff, vet, build, `go test -race`. Actions pinned by SHA.
@@ -58,5 +62,7 @@ Settled in review; do not re-raise.
   They never fall back to the `VERSIONS/glueops.yaml` pin, so scripts and playbooks define every
   version themselves.
 - No dev mode and no legacy (non-bundle) ArgoCD CRD install; `argocd` applies no CRDs.
+- `aws calico upgrade` always deletes `aws-node` if it exists, before the install is validated; a
+  failed install is fixed by re-running.
 - Go is built at the `go` version in `go.mod` (CI uses `go-version-file`); keep it on a release with
   no reachable `govulncheck` findings.

@@ -9,8 +9,9 @@
 //  2. The one non-dry-run Apply is doApply, and it refuses to run without a
 //     clearance (a run-time check; only clear sets it). Check never reaches
 //     either of them, so it cannot change the cluster.
-//  3. The plan block prints unconditionally, before the diff branch: the
-//     no-diff path has no confirm and still strips.
+//  3. The plan block prints unconditionally, before the diff branch. The
+//     no-diff path still asks (re-apply to strip tracking or refresh ownership)
+//     and strips nothing on a no.
 //  4. Check exits 1 for drift only and 2 for any failure. Apply returns the
 //     declined error (exit 3) on decline.
 //  5. The command writes only after an explicit yes (or --yes). A clean diff

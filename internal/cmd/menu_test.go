@@ -4,11 +4,19 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+
+	"github.com/glueops/captain-utils/internal/crds"
+	"github.com/glueops/captain-utils/internal/helmx"
+	"github.com/glueops/captain-utils/internal/kube"
 	"github.com/glueops/captain-utils/internal/ui"
+	"github.com/glueops/captain-utils/internal/upgrade"
 )
 
 // menuPrompt is a Script that can also answer Esc (ui.Back) where the menu offers no Back option.
@@ -421,5 +429,130 @@ func TestMenuEndToEndOpensOnTheItemsThenExit(t *testing.T) {
 	a.Prompt = &menuPrompt{Script: ui.Script{Answers: []string{"Exit"}}}
 	if code := a.Execute(context.Background(), []string{"--captain-dir", t.TempDir(), "menu"}); code != 0 || !strings.Contains(out.String(), "Goodbye!") {
 		t.Fatalf("%d %q %q", code, out.String(), errb.String())
+	}
+}
+
+// cancelHelm is Ctrl-C at a chosen point of an upgrade flow: it cancels the item's context there.
+type cancelHelm struct {
+	stubHelm
+	cancel   *context.CancelFunc
+	atDiff   bool // cancel during the diff (before helm applies anything), else during the upgrade
+	upgrades int
+}
+
+func (h *cancelHelm) Diff(ctx context.Context, r helmx.Release, o helmx.DiffOptions, w io.Writer) (bool, error) {
+	if h.atDiff {
+		(*h.cancel)()
+		return false, ctx.Err()
+	}
+	return h.stubHelm.Diff(ctx, r, o, w)
+}
+
+// Upgrade is what helm's SDK does on cancel: return "context canceled" at once (its goroutine
+// would keep applying; here that is the `upgrades` count the test must not see grow later).
+func (h *cancelHelm) Upgrade(ctx context.Context, r helmx.Release) (*helmx.Result, error) {
+	h.upgrades++
+	(*h.cancel)()
+	return nil, fmt.Errorf("UPGRADE FAILED: %w", ctx.Err())
+}
+
+func interruptRig(t *testing.T, h *cancelHelm, answers ...string) (*menu, *menuPrompt, *bytes.Buffer) {
+	t.Helper()
+	var out, errb bytes.Buffer
+	prompt := &menuPrompt{Script: ui.Script{Answers: answers}}
+	a := NewApp("v0.0.0-test", "abc", &out, &errb)
+	a.NewCluster = func(string) (Cluster, error) { return fakeCluster{}, nil }
+	a.NewHelm = func(string) upgrade.Helm { return h }
+	a.Prompt = prompt
+	a.Root()
+	a.v.Set("captain-dir", fullCaptain(t))
+	a.yes = true
+	a.p = ui.New(&out, &errb, true)
+	m := a.newMenu()
+	h.cancel = new(context.CancelFunc)
+	m.itemCtx = func(ctx context.Context) (context.Context, context.CancelFunc) {
+		c, cancel := context.WithCancel(ctx)
+		*h.cancel = cancel
+		return c, cancel
+	}
+	m.getenv = func(string) string { return "" }
+	return m, prompt, &errb
+}
+
+// Ctrl-C once helm has started the upgrade must end the menu (exit 130, as the bash menu did):
+// helm's SDK goes on applying after "context canceled", so going back to the item list would
+// let a second upgrade start beside the first.
+func TestMenuCtrlCDuringAHelmUpgradeEndsTheMenu(t *testing.T) {
+	for _, item := range []struct{ name, item, version string }{
+		{"argocd", "argocd", "9.3.7"}, {"platform", "glueops-platform", "v0.85.0"},
+	} {
+		t.Run(item.name, func(t *testing.T) {
+			h := &cancelHelm{}
+			m, prompt, errb := interruptRig(t, h, item.item, item.version, "Exit")
+			if code := m.Run(context.Background()); code != 130 {
+				t.Fatalf("exit %d, want 130; err %q", code, errb)
+			}
+			if h.upgrades != 1 || len(prompt.Asked) != 2 {
+				t.Fatalf("upgrades %d, asked %q: the menu went on after the interrupted upgrade", h.upgrades, prompt.Asked)
+			}
+			if !strings.Contains(errb.String(), "cannot be stopped") || strings.Contains(m.a.Out.(*bytes.Buffer).String(), "Goodbye!") {
+				t.Fatalf("err %q", errb)
+			}
+		})
+	}
+}
+
+// Before helm starts applying (the diff, a prompt) Ctrl-C still returns to the menu.
+func TestMenuCtrlCBeforeTheUpgradeReturnsToTheMenu(t *testing.T) {
+	h := &cancelHelm{atDiff: true}
+	m, prompt, errb := interruptRig(t, h, "argocd", "9.3.7", "Exit")
+	if code := m.Run(context.Background()); code != 0 {
+		t.Fatalf("exit %d; err %q", code, errb)
+	}
+	if h.upgrades != 0 || len(prompt.Asked) != 3 || !strings.Contains(errb.String(), "interrupted") {
+		t.Fatalf("upgrades %d asked %q err %q", h.upgrades, prompt.Asked, errb)
+	}
+}
+
+// crdsCancelCluster is Ctrl-C right after the first real (non-dry-run) CRD apply.
+type crdsCancelCluster struct {
+	fakeCluster
+	cancel  *context.CancelFunc
+	applied *[]string
+}
+
+func (c crdsCancelCluster) Apply(ctx context.Context, o *unstructured.Unstructured, opts kube.ApplyOptions) (*unstructured.Unstructured, error) {
+	if !opts.DryRun {
+		*c.applied = append(*c.applied, o.GetName())
+		(*c.cancel)()
+	}
+	return c.fakeCluster.Apply(ctx, o, opts)
+}
+
+type twoCRDs struct{}
+
+func (twoCRDs) CRDBundle(context.Context, string, string, string) (*helmx.CRDBundle, error) {
+	doc := "---\napiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: %s\n"
+	return &helmx.CRDBundle{Manifest: []byte(fmt.Sprintf(doc, "a.x.io") + fmt.Sprintf(doc, "b.x.io")), Union: 2}, nil
+}
+
+// Ctrl-C during a crds apply started from the menu stops the apply loop (nothing is applied after
+// it, unlike a helm upgrade) and so may return to the item list.
+func TestMenuCtrlCDuringCRDsApplyStopsTheApplyAndReturnsToTheMenu(t *testing.T) {
+	h := &cancelHelm{}
+	m, prompt, errb := interruptRig(t, h, "crds", "v0.1.6", "Exit")
+	var applied []string
+	m.a.NewCluster = func(string) (Cluster, error) {
+		return crdsCancelCluster{cancel: h.cancel, applied: &applied}, nil
+	}
+	m.a.NewCRDSource = func(string) crds.Source { return twoCRDs{} }
+	if code := m.Run(context.Background()); code != 0 {
+		t.Fatalf("exit %d; err %q", code, errb)
+	}
+	if strings.Join(applied, ",") != "a.x.io" {
+		t.Fatalf("applied %v: the apply went on after Ctrl-C", applied)
+	}
+	if len(prompt.Asked) != 3 || !strings.Contains(errb.String(), "interrupted") {
+		t.Fatalf("asked %q err %q", prompt.Asked, errb)
 	}
 }

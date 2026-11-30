@@ -72,6 +72,9 @@ type App struct {
 	// yes is --yes, read from the flag alone: an exported environment variable outlives the
 	// command it was set for, so only the explicit flag approves a confirmation.
 	yes bool
+	// stillApplying is set when the command ended because helm was interrupted mid-upgrade
+	// (upgrade.ErrStillApplying): the menu must then exit rather than return to its items.
+	stillApplying bool
 	// running is set once a command's RunE has started: an error before that is a usage error.
 	running bool
 }
@@ -181,6 +184,11 @@ func (a *App) Execute(ctx context.Context, args []string) int {
 	err := root.ExecuteContext(ctx)
 	if err == nil {
 		return 0
+	}
+	if errors.Is(err, upgrade.ErrStillApplying) {
+		a.stillApplying = true
+		a.printer().Error("%v", err)
+		return 130
 	}
 	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		a.printer().Warn("interrupted")

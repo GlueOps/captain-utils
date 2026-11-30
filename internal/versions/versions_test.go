@@ -140,7 +140,7 @@ argocd_app_version v3.2.12 v3.2.12 ok
 glueops_platform_version v0.84.0 v0.85.0 x
 calico_helm_chart_version v3.31.4 v3.31.4 ok
 tigera_operator_version v1.40.7 v1.40.7 ok
-calico_ctl_version N/A* v3.31.4 x
+calico_ctl_version v3.31.4 v3.31.4 ok
 terraform_module_version v0.50.0 v0.51.0 x
 `
 	if got := render(rows); got != want {
@@ -165,7 +165,7 @@ argocd_app_version N/A v3.2.12 x
 glueops_platform_version N/A v0.85.0 x
 calico_helm_chart_version N/A v3.31.4 x
 tigera_operator_version N/A v1.40.7 x
-calico_ctl_version N/A* v3.31.4 x
+calico_ctl_version N/A v3.31.4 x
 `
 	if got := render(rows); got != want {
 		t.Fatalf("rows:\n%s", got)

@@ -18,9 +18,6 @@ import (
 // NA is shown when a current version cannot be read.
 const NA = "N/A"
 
-// NotLive marks a current value that is not read from the cluster.
-const NotLive = "*"
-
 // Row is one line of the table.
 type Row struct {
 	Name    string `json:"name"`
@@ -116,9 +113,9 @@ func Collect(ctx context.Context, repo captain.Repo, cl Cluster, note func(strin
 		}
 		return orNA(tag, nil)
 	})
-	// nothing on the cluster reports calicoctl's version (the Python helper showed
-	// the calico chart version here, which is a different thing)
-	add(glueops, captain.CalicoCtlVersion, "calico_ctl_version", func() string { return NA + NotLive })
+	// nothing on the cluster reports calicoctl's version: as the Python helper did, the row compares
+	// the pin with the calico release's chart version, so the table can go all green
+	add(glueops, captain.CalicoCtlVersion, "calico_ctl_version", func() string { return orNA(cl.ReleaseChartVersion(ctx, "calico")) })
 	if hasTF {
 		add(glueops, captain.TerraformModuleVer, "terraform_module_version", func() string { return orNA(aws.CurrentModuleRef(tf), nil) })
 	} else {

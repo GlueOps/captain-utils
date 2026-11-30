@@ -10,9 +10,11 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/huh"
+	"github.com/charmbracelet/x/ansi"
 	"golang.org/x/term"
 )
 
@@ -71,9 +73,18 @@ func (t *TTY) run(f huh.Field) error {
 		return ErrNoTerminal
 	}
 	// gum choose/confirm/input backed out on Esc as well as Ctrl-C; huh's default is Ctrl-C only
+	return newForm(f).WithInput(t.In).WithOutput(t.Out).WithShowHelp(false).Run()
+}
+
+// newForm is a one-field form with the prompter's key bindings: Esc backs out as well as Ctrl-C
+// (as gum did), and Tab completes a path suggestion (read -e did) instead of moving on, so only
+// Enter submits an input.
+func newForm(f huh.Field) *huh.Form {
 	km := huh.NewDefaultKeyMap()
 	km.Quit = key.NewBinding(key.WithKeys("ctrl+c", "esc"))
-	return huh.NewForm(huh.NewGroup(f)).WithKeyMap(km).WithInput(t.In).WithOutput(t.Out).WithShowHelp(false).Run()
+	km.Input.AcceptSuggestion = key.NewBinding(key.WithKeys("tab", "ctrl+e"), key.WithHelp("tab", "complete"))
+	km.Input.Next = key.NewBinding(key.WithKeys("enter"), key.WithHelp("enter", "next"))
+	return huh.NewForm(huh.NewGroup(f)).WithKeyMap(km)
 }
 
 // Choose shows a selection list.
@@ -113,9 +124,7 @@ func (t *TTY) Input(title, placeholder string) (string, error) {
 // Path asks for a directory, completing entries on Tab.
 func (t *TTY) Path(title, prefill string) (string, error) {
 	v := prefill
-	in := huh.NewInput().Title(title).Value(&v)
-	in.SuggestionsFunc(func() []string { return PathSuggestions(v) }, &v)
-	err := t.run(in)
+	err := t.run(pathInput(title, &v))
 	if errors.Is(err, huh.ErrUserAborted) {
 		return "", nil
 	}
@@ -123,6 +132,13 @@ func (t *TTY) Path(title, prefill string) (string, error) {
 		return "", err
 	}
 	return CleanPath(v), nil
+}
+
+// pathInput is the Path prompt's field: v holds the text, Tab completes it.
+func pathInput(title string, v *string) *huh.Input {
+	in := huh.NewInput().Title(title).Value(v)
+	in.SuggestionsFunc(func() []string { return PathSuggestions(*v) }, v)
+	return in
 }
 
 // PathSuggestions completes the last element of a typed path to the
@@ -181,39 +197,145 @@ func CleanPath(p string) string {
 	return abs
 }
 
-// Pager shows content in a scrollable viewport (q, Esc or Ctrl-C to leave);
-// without a terminal it prints content as is.
+// Pager shows content in a scrollable viewport (q, Esc or Ctrl-C to leave); long lines wrap,
+// lines are numbered and / searches (n and N for the next and previous match). Without a
+// terminal it prints content as is.
 func (t *TTY) Pager(content string) error {
 	if !t.Interactive() || !IsTerminal(t.Out) {
 		_, err := io.WriteString(t.Out, content)
 		return err
 	}
-	_, err := tea.NewProgram(pager{content: content}, tea.WithInput(t.In), tea.WithOutput(t.Out), tea.WithAltScreen()).Run()
+	_, err := tea.NewProgram(newPager(content), tea.WithInput(t.In), tea.WithOutput(t.Out), tea.WithAltScreen()).Run()
 	return err
 }
 
+// pager is the diff pager: gum pager's soft wrap, line numbers and / search. The content is
+// wrapped to the terminal width (ANSI colour is kept), so no part of a changed line is cut off.
 type pager struct {
-	content string
+	lines   []string // content, one entry per source line
 	vp      viewport.Model
+	rows    []string // the wrapped, numbered rows the viewport shows
+	plain   []string // rows without ANSI codes, what a search matches
+	width   int
 	ready   bool
+	typing  bool // the search prompt is open
+	search  textinput.Model
+	query   string
+	matches []int // row indexes
+	at      int   // index into matches
+}
+
+func newPager(content string) pager {
+	ti := textinput.New()
+	ti.Prompt = "/"
+	ti.CharLimit = 200
+	return pager{lines: strings.Split(strings.TrimSuffix(content, "\n"), "\n"), search: ti}
+}
+
+// layout wraps every line to width and prefixes it with its number (blank on continuation rows).
+func (p *pager) layout(width int) {
+	gutter := len(fmt.Sprint(len(p.lines)))
+	textW := width - gutter - 1
+	if textW < 10 {
+		textW = 10
+	}
+	p.rows, p.plain = p.rows[:0], p.plain[:0]
+	for n, l := range p.lines {
+		wrapped := strings.Split(ansi.Wrap(strings.TrimRight(l, "\r"), textW, ""), "\n")
+		for k, w := range wrapped {
+			num := strings.Repeat(" ", gutter)
+			if k == 0 {
+				num = fmt.Sprintf("%*d", gutter, n+1)
+			}
+			p.rows = append(p.rows, "\x1b[2m"+num+"\x1b[0m "+w)
+			p.plain = append(p.plain, ansi.Strip(w))
+		}
+	}
+	p.width = width
+	p.vp.SetContent(strings.Join(p.rows, "\n"))
+	p.find(p.query, false)
+}
+
+// find lists the rows containing q (case-insensitive); jump moves to the first one at or below the top.
+func (p *pager) find(q string, jump bool) {
+	p.query, p.matches, p.at = q, nil, 0
+	if q == "" {
+		return
+	}
+	lq := strings.ToLower(q)
+	for i, r := range p.plain {
+		if strings.Contains(strings.ToLower(r), lq) {
+			p.matches = append(p.matches, i)
+		}
+	}
+	if jump && len(p.matches) > 0 {
+		for k, m := range p.matches {
+			if m >= p.vp.YOffset {
+				p.at = k
+				break
+			}
+		}
+		p.vp.SetYOffset(p.matches[p.at])
+	}
+}
+
+func (p *pager) step(delta int) {
+	if len(p.matches) == 0 {
+		return
+	}
+	p.at = (p.at + delta + len(p.matches)) % len(p.matches)
+	p.vp.SetYOffset(p.matches[p.at])
 }
 
 func (p pager) Init() tea.Cmd { return nil }
 
 func (p pager) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
-	case tea.KeyMsg:
-		switch m.String() {
-		case "q", "esc", "ctrl+c":
-			return p, tea.Quit
-		}
 	case tea.WindowSizeMsg:
 		if !p.ready {
 			p.vp = viewport.New(m.Width, m.Height-1)
-			p.vp.SetContent(p.content)
 			p.ready = true
 		} else {
 			p.vp.Width, p.vp.Height = m.Width, m.Height-1
+		}
+		p.layout(m.Width)
+		return p, nil
+	case tea.KeyMsg:
+		if p.typing {
+			switch m.String() {
+			case "enter":
+				p.typing = false
+				p.search.Blur()
+				p.find(p.search.Value(), true)
+				return p, nil
+			case "esc", "ctrl+c":
+				p.typing = false
+				p.search.Blur()
+				return p, nil
+			}
+			var cmd tea.Cmd
+			p.search, cmd = p.search.Update(msg)
+			return p, cmd
+		}
+		switch m.String() {
+		case "q", "esc", "ctrl+c":
+			return p, tea.Quit
+		case "/":
+			p.typing = true
+			p.search.SetValue("")
+			return p, p.search.Focus()
+		case "n":
+			p.step(1)
+			return p, nil
+		case "N":
+			p.step(-1)
+			return p, nil
+		case "g", "home":
+			p.vp.GotoTop()
+			return p, nil
+		case "G", "end":
+			p.vp.GotoBottom()
+			return p, nil
 		}
 	}
 	var cmd tea.Cmd
@@ -225,7 +347,16 @@ func (p pager) View() string {
 	if !p.ready {
 		return ""
 	}
-	return p.vp.View() + fmt.Sprintf("\n %3.f%%  ↑/↓ PgUp/PgDn scroll, q quits", p.vp.ScrollPercent()*100)
+	status := fmt.Sprintf(" %3.f%%  ↑/↓ PgUp/PgDn scroll, / search, n/N next/previous match, q quits", p.vp.ScrollPercent()*100)
+	switch {
+	case p.typing:
+		status = p.search.View()
+	case p.query != "" && len(p.matches) == 0:
+		status = fmt.Sprintf(" no match for %q (/ searches again, q quits)", p.query)
+	case p.query != "":
+		status = fmt.Sprintf(" match %d/%d for %q  n/N next/previous, / searches again, q quits", p.at+1, len(p.matches), p.query)
+	}
+	return p.vp.View() + "\n" + ansi.Truncate(status, p.width, "")
 }
 
 // Script is a Prompter for tests: it answers from a queue and records each question.

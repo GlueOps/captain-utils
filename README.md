@@ -96,7 +96,8 @@ CRD, or with `-o json`: `{"version", "applied": [...], "unchanged": [...], "fail
 "established": true|false, "error"}`. `applied` are CRDs applied with a content change, `unchanged` ones with none,
 `established` is true once the post-apply wait saw every bundle CRD Established. A declined or in-sync run
 applies nothing; `error` is set whenever the run did not finish (a failure, a usage error, a declined confirm), and
-`applied` still lists what was applied when only the post-apply check failed. `error` is always there (`""` when
+`applied` still lists what was applied when only the post-apply check failed. An interrupted apply (exit 130)
+lists in `applied` / `unchanged` the CRDs applied before the interrupt; the rest were not touched and are in no list. `error` is always there (`""` when
 the run finished), and `appliedCount` / `unchangedCount` count the lists; `--summary` (with `-o json`, exit 2 otherwise)
 leaves the CRD name lists out and keeps the counts and `failed`. The menu treats 3 as skipped, not as a failure.
 
@@ -109,8 +110,11 @@ rejects before the command runs prints `{"error": "..."}` when `-o json` is on t
 Lists are always `[]`, never `null`.
 
 - `crds check`: `{"version", "inSync", "total", "new", "changed", "differs": [...], "terminating": [...],
-  "notEstablished": [...], "notOwned": [...], "notOnCluster", "reasons": [...], "error"}` (`error` is `""` when the check ran; `--summary` leaves `differs` out). `inSync` is true
-  exactly when the exit code is 0. When the check itself failed, `error` is set and the lists are empty.
+  "notEstablished": [...], "notOwned": [...], "notOnCluster", "trackedAnnotation": [...], "trackedLabel": [...],
+  "reasons": [...], "error"}` (`error` is `""` when the check ran; `--summary` leaves `differs` out). `inSync` is true
+  exactly when the exit code is 0. `trackedAnnotation` / `trackedLabel` name the CRDs that carry ArgoCD's
+  tracking-id annotation / instance label (`apply` strips them; an ArgoCD app prunes a CRD it tracks once it
+  leaves the app's desired state). They do not change the exit code. When the check itself failed, `error` is set and the lists are empty.
 - upgrades: `{"release", "namespace", "chart", "version", "action", "changed", "diff", "diffLines", "status",
   "revision", "notes", "warnings", "error"}`; every key is always there (`changed` is `null` when the run stopped before the diff,
   `warnings` is `[]` unless something went wrong without stopping the run, such as a failed `aws-node` delete). `action` is `diff` (a diff command), `installed` or `upgraded`, `declined` (exit 3) or
@@ -118,7 +122,10 @@ Lists are always `[]`, never `null`.
   `none` (nothing changed: stopped before the upgrade, see `error`). `changed` and `diff` are the helm diff, which -o json keeps
   out of the pager; `diff` is empty when nothing changed. At a terminal without `--yes` the diff is also shown on stderr before the confirm. Run `diff -o json`, then `upgrade --yes -o json`.
   `--no-diff` (with `-o json` only; exit 2 otherwise) leaves the diff text out, which for the platform chart is
-  about 160 KB: `changed` and `diffLines` still say whether and how much changed.
+  about 160 KB: `changed` and `diffLines` still say whether and how much changed. The diff text can also contain
+  credentials: helm-diff redacts only `kind: Secret`, so ConfigMap data and the inline values of ArgoCD
+  Applications print in full, here and in the diff shown on stderr before a confirm. Unattended runs that keep
+  their output should pass `--no-diff`.
 
 The `aws` main.tf commands edit `terraform/kubernetes/main.tf` and nothing else: review
 the diff, commit, and run tofu as usual. They also accept the old menu
@@ -143,8 +150,8 @@ lines to stderr.
   `terraform/kubernetes/main.tf` or `VERSIONS/aws.yaml` (k3d): those rows are
   left out with a note. A cluster read that fails shows `N/A` instead of
   crashing.
-- `calico_ctl_version` shows `N/A*`: the helper showed the calico chart version,
-  and nothing on the cluster reports calicoctl's.
+- `calico_ctl_version` compares the pin with the `calico` release's chart version, as the
+  helper did (nothing on the cluster reports calicoctl's own version), so the table can go all green.
 - `aws eks-addons` sets the pins even without a local `terraform.tfstate` (the
   helper silently did nothing with a remote backend).
 - `aws nodepools` accepts a blank line between the node pool list and
@@ -167,7 +174,8 @@ lines to stderr.
   deletes the `aws-node` daemonset and installs. A first install (no `calico` release yet) has no
   diff to show: validating the render needs the chart's own CRDs, which only the install creates, so the
   diff is skipped with a note and the confirm says "install".
-- Helm release history is capped at the helm CLI's default (10 revisions); it was unlimited.
+- Helm release history is capped at 10 revisions, the helm CLI's default, so it is the same as with the helm
+  the bash menu ran. (Fixed in this PR: the port on `main` did not set the cap, and the SDK then keeps every revision.)
 - The `chosen version:` line goes to stderr with the other status lines, so `platform diff` / `argocd diff`
   print only the diff on stdout.
 - An empty diff says so instead of opening an empty pager.
@@ -190,6 +198,16 @@ lines to stderr.
 - A step that fails (or that you stop with Ctrl-C) prints its error and returns to the menu.
   In bash `set -e` ended the whole menu on most failures and Ctrl-C ended it everywhere. Esc or
   Ctrl-C at a menu still leaves it; `Exit` in the `aws` submenu still leaves the whole menu.
+  The exception is Ctrl-C once a helm upgrade has started (`argocd`, `glueops-platform`, calico): helm's
+  SDK keeps applying in the background until the process exits, so the menu exits 130, as bash did, instead
+  of returning to the item list where a second upgrade could start beside the first. Ctrl-C during the
+  diff, the pager or a prompt still returns to the menu, and a `crds` apply stops at the next CRD.
+- SIGTERM stops a running item the way Ctrl-C does.
+- `app_chart_preflight` stopped with Ctrl-C or SIGTERM says `Preflight interrupted: no verdict.` instead of
+  reporting the exit code as a verdict.
+- The diff pager wraps long lines (nothing is cut at the terminal width), numbers the lines, and has `/`
+  search with `n` / `N`, as `gum pager` did. Tab accepts the path suggestion in the `custom` prompts, as
+  `read -e` did; Enter submits.
 - `crds` offers the pin, `custom` or `Back`, then a confirm. A declined confirm (exit 3) is shown as
   skipped; any other failure says the CRDs were not applied, or only partly (the result line above it
   names which).
@@ -263,13 +281,16 @@ lines to stderr.
 ## Agent use (changes after phase 4)
 
 - `pods list [--all] [-o json]` is a one-shot snapshot (the unhealthy pods, or every pod with `--all`);
-  `-o json` prints an array of `{namespace, name, ready, status, restarts, age}` (`[]` when none).
+  `-o json` prints an array of `{namespace, name, ready, status, restarts, age}` (`[]` when none). On a
+  failure (exit 1, for example the cluster cannot be reached) it prints an object `{"error": "..."}`
+  instead of an array.
   `pods watch` stays the refresh loop.
 - `aws eks-addons|kubernetes|nodepools` take `-o json`: stdout is one
   `{file, dryRun, changed, written, changes: [{line, key, old, new}], diff, error}` and the diff text is in
   `diff`. Exit codes are unchanged, and a failure still prints the object with `error` set.
 - `versions diff` accepts `-o text` (the table) like every other command; `table`, `csv` and `json` still work.
-  An invalid `-o` value is a usage error (exit 2).
+  An invalid `-o` value is a usage error (exit 2). With `-o json` it prints an array of rows, or on a failure
+  (exit 1) an object `{"error": "..."}`, as `pods list` does.
 - A command line cobra rejects before the command runs (an unknown flag, say) prints
   `{"error": "..."}` on stdout, exit 2, when `-o json` is on the line. Without `-o json` stdout stays empty.
 
@@ -282,7 +303,7 @@ Without a terminal every prompt fails fast with a hint, data goes to stdout and 
 | `versions diff`, `pods list`, `pods watch --once`, `crds check`, `platform diff`, `argocd diff` | no | `--version` or `--chart-dir` for the `crds`, `platform` and `argocd` ones |
 | `crds apply`, `platform upgrade`, `argocd upgrade` | yes | `--version` (or `--chart-dir`) and `--yes` |
 | `aws calico upgrade` | yes (deletes `aws-node`, installs calico) | `--yes` |
-| `aws eks-addons\|kubernetes\|nodepools` | edits `main.tf` / `VERSIONS/aws.yaml` in the captain repo (`--dry-run` to preview) | nothing |
+| `aws eks-addons\|kubernetes\|nodepools` | edits `terraform/kubernetes/main.tf` in the captain repo (`--dry-run` to preview) | nothing |
 
 `pods watch` never returns without `--once`; use `pods list` for a snapshot. The whole production flow
 without parsing text: `crds check --version V -o json`, `crds apply --version V --yes -o json`,
@@ -295,10 +316,21 @@ without parsing text: `crds check --version V -o json`, `crds apply --version V 
   `failed`); CRDs after an interruption were not touched. Fix the cause and re-run `crds apply`; it is
   idempotent, and `crds check` says what is still out of sync.
 - A helm upgrade failed (`"action": "failed"`): `helm status` / `helm history` on the release, then re-run the
-  same command. A `pending-*` status means a helm lock left by an interrupted run: `helm rollback` to the last
-  deployed revision (or wait for the other run to end) before re-running.
+  same command. The releases are `argocd` in `glueops-core`, `glueops-platform` in `glueops-core` and
+  `calico` in `tigera-operator`.
+- A `pending-install` or `pending-upgrade` status is a helm lock, and every re-run fails on it. This tool
+  cannot clear it: use the `helm` CLI or `kubectl`. First make sure it is a dead run and not someone
+  else's upgrade still going: `helm history <release> -n <namespace>` shows when the pending revision
+  started. Then:
+  - `pending-install` (a first install; there is no deployed revision to roll back to, and
+    `helm rollback` to "the last deployed revision" fails): `helm rollback <release> 1 -n <namespace>`,
+    then re-run.
+  - `pending-upgrade`: `kubectl delete secret sh.helm.release.v1.<release>.v<N> -n <namespace>`, where
+    `<N>` is the pending revision, then re-run (it converges in one step). `helm rollback` to the last good
+    revision also works, but leaves the release `failed` and needs a second upgrade.
 - `aws calico upgrade` failed after `aws-node` was removed: the cluster has no CNI until calico is
-  installed, so re-run it (it skips the `aws-node` delete when it is already gone).
+  installed, so re-run it (it skips the `aws-node` delete when it is already gone). If the `calico` release
+  is `pending-install`, clear the lock as above first: a re-run fails until then.
 
 ## Development
 

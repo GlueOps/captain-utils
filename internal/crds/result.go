@@ -121,7 +121,11 @@ type CheckReport struct {
 	NotEstablished []string `json:"notEstablished"`
 	NotOwned       []string `json:"notOwned"`
 	NotOnCluster   int      `json:"notOnCluster"`
-	Reasons        []string `json:"reasons"`
+	// TrackedAnnotation and TrackedLabel are the CRDs carrying ArgoCD's tracking-id annotation
+	// and instance label (apply strips them). They do not make check exit 1.
+	TrackedAnnotation []string `json:"trackedAnnotation"`
+	TrackedLabel      []string `json:"trackedLabel"`
+	Reasons           []string `json:"reasons"`
 	// Error is set instead of the findings when the check itself failed (exit 2); always present,
 	// "" when the check ran.
 	Error string `json:"error"`
@@ -133,7 +137,7 @@ func NewCheckReport(version string, total int) *CheckReport { return newCheckRep
 func newCheckReport(version string, total int) *CheckReport {
 	return &CheckReport{
 		Version: version, Total: total,
-		Differs: []string{}, Terminating: []string{}, NotEstablished: []string{}, NotOwned: []string{}, Reasons: []string{},
+		Differs: []string{}, Terminating: []string{}, NotEstablished: []string{}, NotOwned: []string{}, TrackedAnnotation: []string{}, TrackedLabel: []string{}, Reasons: []string{},
 	}
 }
 
@@ -144,7 +148,7 @@ func (r *CheckReport) WriteJSON(w io.Writer, summary bool) error {
 	if summary {
 		r.Differs = []string{}
 	}
-	for _, l := range []*[]string{&r.Differs, &r.Terminating, &r.NotEstablished, &r.NotOwned, &r.Reasons} {
+	for _, l := range []*[]string{&r.Differs, &r.Terminating, &r.NotEstablished, &r.NotOwned, &r.TrackedAnnotation, &r.TrackedLabel, &r.Reasons} {
 		*l = nonNil(*l)
 	}
 	return writeJSON(w, r)

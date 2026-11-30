@@ -84,7 +84,7 @@ func (a *App) runFlow(output string, noDiff, diffOnly bool, flow func(d *upgrade
 }
 
 func addOutputFlag(c *cobra.Command, output *string, noDiff *bool) *cobra.Command {
-	c.Flags().StringVarP(output, "output", "o", "text", "result format: text or json (stdout is then only the JSON: {release, namespace, chart, version, action, changed, diff, diffLines, status, revision, notes, error})")
+	c.Flags().StringVarP(output, "output", "o", "text", "result format: text or json (stdout is then only the JSON: {release, namespace, chart, version, action, changed, diff, diffLines, status, revision, notes, warnings, error}; see README \"Exit codes\")")
 	c.Flags().BoolVar(noDiff, "no-diff", false, "with -o json: leave the helm diff text out of the result (changed and diffLines still say whether and how much it changed)")
 	return c
 }
@@ -218,7 +218,7 @@ func (a *App) podsCmd() *cobra.Command {
 		Use:   "list",
 		Short: "One snapshot of the unhealthy pods (every pod with --all), then exit",
 		Long: "Prints once, without a refresh loop, the pods whose status contains " + strings.Join(kube.UnhealthyStatuses, ", ") +
-			".\nWith -o json stdout is a JSON array of {namespace, name, ready, status, restarts, age} ([] when none).",
+			".\nWith -o json stdout is a JSON array of {namespace, name, ready, status, restarts, age} ([] when none),\nor an object {error} when the list failed (exit 1).",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := checkFormat(output); err != nil {

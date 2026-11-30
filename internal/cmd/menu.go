@@ -44,7 +44,17 @@ type menu struct {
 	preflight func(ctx context.Context, bin string, args []string) int
 	lookPath  func(string) (string, error)
 	getenv    func(string) string
+	// itemCtx is the context an item runs under (itemContext; tests cancel it by hand).
+	itemCtx func(context.Context) (context.Context, context.CancelFunc)
+	// stuck is set when an item was interrupted while helm was applying: see errApplying.
+	stuck bool
 }
+
+// errApplying ends the menu (exit 130) after Ctrl-C while a helm upgrade was running. As in the
+// bash menu, where helm was a child process, nothing more may be sent to the cluster, and
+// helm's SDK keeps applying in the background until the process exits: returning to the item
+// list would let the operator start a second upgrade beside the first.
+var errApplying = errors.New("a helm upgrade was interrupted while applying and cannot be stopped; leaving the menu, check the release (helm history / the argocd, glueops-platform and calico pods) before running it again")
 
 // menuCmd is `captain-utils menu`, also what `captain_utils` with no arguments runs.
 func (a *App) menuCmd() *cobra.Command {
@@ -56,7 +66,9 @@ codespace's captain_utils menu offered them. Each item runs the subcommand of th
 same name; run from the captain repo root.
 
 Esc or Ctrl-C at a menu leaves it; Ctrl-C while an item runs stops that item and
-returns to the menu.`,
+returns to the menu, except during a helm upgrade that has started (argocd,
+glueops-platform, aws → calico): helm cannot be stopped from here, so Ctrl-C then
+leaves the menu with exit 130, as it did when helm was a child process.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			m := a.newMenu()
@@ -69,7 +81,7 @@ returns to the menu.`,
 }
 
 func (a *App) newMenu() *menu {
-	m := &menu{a: a, repo: a.repo(), lookPath: exec.LookPath, getenv: os.Getenv}
+	m := &menu{a: a, repo: a.repo(), lookPath: exec.LookPath, getenv: os.Getenv, itemCtx: itemContext}
 	m.run = m.runSubcommand
 	m.preflight = m.execPreflight
 	return m
@@ -108,9 +120,14 @@ func (m *menu) globalArgs() []string {
 }
 
 func (m *menu) runSubcommand(ctx context.Context, args ...string) int {
-	ictx, stop := itemContext(ctx)
+	ictx, stop := m.itemCtx(ctx)
 	defer stop()
-	return m.a.child().Execute(ictx, append(m.globalArgs(), args...))
+	c := m.a.child()
+	rc := c.Execute(ictx, append(m.globalArgs(), args...))
+	if c.stillApplying {
+		m.stuck = true
+	}
+	return rc
 }
 
 // choose asks one question; Esc and Ctrl-C come back as ui.Back.
@@ -133,7 +150,10 @@ func (m *menu) Run(ctx context.Context) int {
 	if !ok {
 		return 1
 	}
-	if err := m.session(ctx); err != nil {
+	if err := m.session(ctx); errors.Is(err, errApplying) {
+		p.Alert("%v", err)
+		return 130
+	} else if err != nil {
 		p.Error("%v", err)
 		return 1
 	}
@@ -167,6 +187,9 @@ func (m *menu) checkCodespaceVersion() (bool, error) {
 func (m *menu) session(ctx context.Context) error {
 	items := []string{itemDiffTable, itemCRDs, itemArgocd, itemPlatform, itemPreflight, itemAWS, itemPods, itemExit}
 	for {
+		if m.stuck {
+			return errApplying
+		}
 		item, err := m.choose(items...)
 		if err != nil {
 			return err
@@ -290,7 +313,7 @@ func (m *menu) appChartPreflight(ctx context.Context) {
 	if kc := m.a.opts().KubeContext; kc != "" {
 		args = append(args, "--context", kc)
 	}
-	ictx, stop := itemContext(ctx)
+	ictx, stop := m.itemCtx(ctx)
 	defer stop()
 	rc := m.preflight(ictx, bin, args)
 	if ictx.Err() != nil {

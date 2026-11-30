@@ -155,13 +155,19 @@ func (d *Deps) plan(version string, b *bundle, live []*unstructured.Unstructured
 	} else {
 		fmt.Fprintln(d.Out, "  apply:  no content changes")
 	}
+	strip := func() {
+		fmt.Fprintf(d.Out, "  strip:  ArgoCD tracking-id from %d, instance label from %d\n", len(ann), len(lab))
+	}
 	if !apply {
-		return // check changes nothing: strip, wait and keep describe an apply
+		// check changes nothing (wait and keep describe an apply), but it is the read-only way to
+		// find a CRD an ArgoCD app tracks: it is pruned once it leaves that app's desired state
+		strip()
+		return
 	}
 	if n := csaManaged(live); n > 0 {
 		fmt.Fprintf(d.Out, "  migrate: client-side-apply ownership of %d CRD(s) moves to %s (last-applied-configuration is dropped; the diff above does not show it). Labels and annotations the bundle does not declare that a client-side apply set (helm.sh/chart, cert-manager inject-ca-from, spec.conversion) are DROPPED by this migration\n", n, FieldManager)
 	}
-	fmt.Fprintf(d.Out, "  strip:  ArgoCD tracking-id from %d, instance label from %d\n", len(ann), len(lab))
+	strip()
 	// An observation, not a promise: the documented crds -> argocd -> crds order means
 	// the argocd release is itself what creates a terminating CRD.
 	if len(dying) > 0 {
@@ -215,10 +221,11 @@ func (d *Deps) clear(ctx context.Context, live []*unstructured.Unstructured) (cl
 }
 
 // doApply is the only mutating Apply in this package, and it cannot run without
-// a clearance. It applies every CRD and reports all failures, as kubectl apply does.
-func (d *Deps) doApply(ctx context.Context, b *bundle, c clearance) (failed []Failure) {
+// a clearance. It applies every CRD and reports all failures, as kubectl apply does;
+// done are the CRDs that applied, so an interrupted run can still say what it changed.
+func (d *Deps) doApply(ctx context.Context, b *bundle, c clearance) (done []string, failed []Failure) {
 	if !c.ok {
-		return []Failure{{Error: "BUG: doApply called without a clearance"}}
+		return nil, []Failure{{Error: "BUG: doApply called without a clearance"}}
 	}
 	d.P.Note("+ server-side apply of %d CRDs (force-conflicts, field manager %s)", b.total(), FieldManager)
 	for _, obj := range b.objs {
@@ -233,9 +240,11 @@ func (d *Deps) doApply(ctx context.Context, b *bundle, c clearance) (failed []Fa
 		}
 		if _, err := d.Cluster.Apply(ctx, obj, kube.ApplyOptions{FieldManager: FieldManager, Force: true}); err != nil {
 			failed = append(failed, Failure{Name: obj.GetName(), Error: fmt.Sprintf("apply %s: %v", obj.GetName(), err)})
+			continue
 		}
+		done = append(done, obj.GetName())
 	}
-	return failed
+	return done, failed
 }
 
 // confirm asks title; only the --yes flag answers for the operator (see ui.Confirm).
@@ -398,11 +407,13 @@ func ApplyResult(ctx context.Context, d *Deps, o Options) (*Result, error) {
 		}
 	}
 	// What an apply leaves is deliberate: it creates what is missing and moves field ownership
-	// onto our manager, but removes nothing a previous installer left on these CRDs (chart
-	// labels, a spec.conversion webhook an older cert-manager chart wrote). Server-side apply
-	// cannot remove a field it does not set, and `replace` erases finalizers. The leftovers are
-	// inert today: every CRD in the bundle serves one version. REVISIT the first time the bundle
-	// serves two versions of a type, because a webhook pointing at a dead service then breaks reads.
+	// onto our manager. On a CRD a previous installer applied server-side it removes nothing that
+	// installer set (chart labels, a spec.conversion webhook an older cert-manager chart wrote):
+	// server-side apply cannot remove a field it does not own, and `replace` erases finalizers.
+	// A CRD applied client-side is the exception (the plan's migrate: line): its fields move to our
+	// manager first, so the ones the bundle does not declare ARE dropped. The leftovers are inert
+	// today: every CRD in the bundle serves one version. REVISIT the first time the bundle serves
+	// two versions of a type, because a webhook pointing at a dead service then breaks reads.
 	//
 	// The snapshot predates the diff, the pager and the confirm — an unbounded human gap. Re-read
 	// it so the terminating check sees the cluster as it is now.
@@ -414,10 +425,12 @@ func ApplyResult(ctx context.Context, d *Deps, o Options) (*Result, error) {
 	if err != nil {
 		return res, err
 	}
-	failed := d.doApply(ctx, b, c)
+	done, failed := d.doApply(ctx, b, c)
 	res.Failed = append(res.Failed, failed...)
 	if err := ctx.Err(); err != nil {
-		// CRDs after the break were not touched, so do not settle them as applied; keep the cancellation visible to Execute (exit 130) rather than flattening it to text
+		// CRDs after the break were not touched: settle only the ones that applied before it, and
+		// keep the cancellation visible to Execute (exit 130) rather than flattening it to text
+		res.settle(done, df.Names, nil)
 		return res, fmt.Errorf("interrupted during the CRD apply (%d failed so far; re-run crds apply): %w", len(failed), err)
 	}
 	res.settle(b.names, df.Names, failedNames(failed))
@@ -519,6 +532,7 @@ func CheckResult(ctx context.Context, d *Deps, o Options) (*CheckReport, error) 
 	rep.New, rep.Changed = df.New, df.Changed
 	rep.Differs = nonNil(df.Names)
 	rep.NotOwned, rep.NotOnCluster = nonNil(un), missing
+	rep.TrackedAnnotation, rep.TrackedLabel = nonNil(argoTrackedAnnotation(live)), nonNil(argoTrackedLabel(live))
 	rep.Terminating = nonNil(terminating(live))
 	rep.NotEstablished = nonNil(notEstablished(live))
 	if n := notOwned; n > 0 {

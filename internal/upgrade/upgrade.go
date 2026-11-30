@@ -7,6 +7,7 @@ package upgrade
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -105,6 +106,12 @@ func (d *Deps) showDiff(ctx context.Context, r helmx.Release, diffOnly bool, out
 	return nil
 }
 
+// ErrStillApplying is wrapped around an upgrade that was interrupted once helm had started it.
+// Helm's SDK returns "context canceled" at once but its upgrade goroutine keeps applying the
+// manifests until the process exits (the helm CLI relies on that), so the cancellation did not
+// stop anything: a caller that outlives the command (the menu) must exit instead of carrying on.
+var ErrStillApplying = errors.New("interrupted after helm started applying the release: it may be half-applied (check helm status / helm history before re-running)")
+
 func (d *Deps) upgrade(ctx context.Context, r helmx.Release, out io.Writer) error {
 	d.P.Highlight("The following commands will be executed:")
 	d.P.Note("+ %s", r.Command())
@@ -113,6 +120,9 @@ func (d *Deps) upgrade(ctx context.Context, r helmx.Release, out io.Writer) erro
 	if err != nil {
 		if d.Result != nil {
 			d.Result.Action = ActionFailed // the upgrade was attempted: the release may be half-changed
+		}
+		if ctx.Err() != nil {
+			err = fmt.Errorf("%w: %w", ErrStillApplying, err)
 		}
 		return err
 	}

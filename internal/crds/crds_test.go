@@ -678,8 +678,31 @@ func TestDoApplyRefusesWithoutClearance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := h.d.doApply(context.Background(), b, clearance{}); err == nil || len(h.cl.calls) != 0 {
-		t.Fatalf("%v %v", err, h.cl.calls)
+	if done, failed := h.d.doApply(context.Background(), b, clearance{}); len(failed) == 0 || len(done) != 0 || len(h.cl.calls) != 0 {
+		t.Fatalf("%v %v %v", done, failed, h.cl.calls)
+	}
+}
+
+// regression: an apply interrupted after some CRDs reported applied=[] (and appliedCount 0) although
+// those CRDs were applied. The result lists what applied before Ctrl-C; the rest is untouched.
+func TestInterruptedApplyListsWhatItApplied(t *testing.T) {
+	h := newHarness(t, nil, true, "yes")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.cl.afterApply = func(_ *fakeCluster, name string) {
+		if name == "a.x.io" {
+			cancel() // Ctrl-C right after the first CRD applied
+		}
+	}
+	res, err := ApplyResult(ctx, h.d, Options{Version: "v0.1.6"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v, want it to wrap context.Canceled (exit 130)", err)
+	}
+	if got := strings.Join(h.cl.calls, "|"); got != "apply a.x.io" {
+		t.Fatalf("calls %s: the apply went on after the interrupt", got)
+	}
+	if len(res.Applied) != 1 || res.Applied[0] != "a.x.io" || len(res.Unchanged) != 0 || len(res.Failed) != 0 || res.Established {
+		t.Fatalf("result %+v", res)
 	}
 }
 
@@ -766,16 +789,48 @@ func TestApplyFailsWhenACRDStartsTerminatingDuringTheApply(t *testing.T) {
 }
 
 func TestCheckPrintsNoApplyOnlyPlanLines(t *testing.T) {
-	// regression: check reused the apply plan and said "strip", "the apply waits" and "after you confirm"
+	// regression: check reused the apply plan and said "the apply waits" and "after you confirm"
+	// (the strip: line is the exception: it reports tracking, see TestCheckReportsArgoTracking)
 	h := newHarness(t, nil, false)
 	h.syncLive()
 	if err := Check(context.Background(), h.d, Options{Version: "v0.1.6"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, apply := range []string{"strip:", "wait:", "keep:", "migrate:"} {
+	for _, apply := range []string{"wait:", "keep:", "migrate:"} {
 		if strings.Contains(h.out.String(), apply) {
 			t.Fatalf("check printed %q: %q", apply, h.out)
 		}
+	}
+}
+
+// regression: check said "in sync" with nothing about ArgoCD tracking metadata, which apply strips
+// and which gets a CRD pruned once it leaves an app's desired state. Exit stays 0.
+func TestCheckReportsArgoTracking(t *testing.T) {
+	h := newHarness(t, nil, false)
+	h.cl.put(h.src.manifest, func(o *unstructured.Unstructured) {
+		switch o.GetName() {
+		case "a.x.io":
+			o.SetLabels(map[string]string{argoInstance: "y"})
+		case "b.x.io":
+			o.SetAnnotations(map[string]string{argoTrackingID: "x"})
+		}
+	})
+	rep, err := CheckResult(context.Background(), h.d, Options{Version: "v0.1.6"})
+	if err != nil && !errors.Is(err, ErrDrift) {
+		t.Fatal(err)
+	}
+	if !strings.Contains(h.out.String(), "strip:  ArgoCD tracking-id from 1, instance label from 1") {
+		t.Fatalf("text: %q", h.out)
+	}
+	if len(rep.TrackedLabel) != 1 || rep.TrackedLabel[0] != "a.x.io" || len(rep.TrackedAnnotation) != 1 || rep.TrackedAnnotation[0] != "b.x.io" {
+		t.Fatalf("report: %+v", rep)
+	}
+	var js strings.Builder
+	if err := rep.WriteJSON(&js, false); err != nil || !strings.Contains(js.String(), `"trackedAnnotation": [`) || !strings.Contains(js.String(), `"trackedLabel": [`) {
+		t.Fatalf("%v %s", err, js.String())
+	}
+	if len(h.cl.mutations()) != 0 {
+		t.Fatalf("check mutated: %v", h.cl.calls)
 	}
 }
 

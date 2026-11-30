@@ -4,7 +4,6 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -88,13 +87,8 @@ func (a *App) writeVersions(output string, rows []versions.Row) error {
 		return w.Error()
 	}
 	cells := make([][]string, len(rows))
-	notLive := false
 	for i, r := range rows {
 		cells[i] = []string{r.Name, r.Current, r.Planned, status(r)}
-		notLive = notLive || strings.Contains(r.Current, versions.NotLive)
-	}
-	if notLive {
-		a.p.Warn("Note: a value with an asterisk (*) is not a live version")
 	}
 	a.p.Table([]string{"Tool Name", "Current", "Planned", "Status"}, cells)
 	return nil
