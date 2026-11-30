@@ -54,7 +54,7 @@ type menu struct {
 // bash menu, where helm was a child process, nothing more may be sent to the cluster, and
 // helm's SDK keeps applying in the background until the process exits: returning to the item
 // list would let the operator start a second upgrade beside the first.
-var errApplying = errors.New("a helm upgrade was interrupted while applying and cannot be stopped; leaving the menu, check the release (helm history / the argocd, glueops-platform and calico pods) before running it again")
+var errApplying = errors.New("leaving the menu so nothing more is applied: the helm upgrade was interrupted after it started; check `helm status` / `helm history` on the release before running it again")
 
 // menuCmd is `captain-utils menu`, also what `captain_utils` with no arguments runs.
 func (a *App) menuCmd() *cobra.Command {

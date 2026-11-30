@@ -495,7 +495,7 @@ func TestMenuCtrlCDuringAHelmUpgradeEndsTheMenu(t *testing.T) {
 			if h.upgrades != 1 || len(prompt.Asked) != 2 {
 				t.Fatalf("upgrades %d, asked %q: the menu went on after the interrupted upgrade", h.upgrades, prompt.Asked)
 			}
-			if !strings.Contains(errb.String(), "cannot be stopped") || strings.Contains(m.a.Out.(*bytes.Buffer).String(), "Goodbye!") {
+			if !strings.Contains(errb.String(), "leaving the menu so nothing more is applied") || strings.Contains(m.a.Out.(*bytes.Buffer).String(), "Goodbye!") {
 				t.Fatalf("err %q", errb)
 			}
 		})
