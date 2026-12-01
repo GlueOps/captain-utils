@@ -435,15 +435,20 @@ func TestMenuEndToEndOpensOnTheItemsThenExit(t *testing.T) {
 // cancelHelm is Ctrl-C at a chosen point of an upgrade flow: it cancels the item's context there.
 type cancelHelm struct {
 	stubHelm
-	cancel   *context.CancelFunc
-	atDiff   bool // cancel during the diff (before helm applies anything), else during the upgrade
-	upgrades int
+	cancel *context.CancelFunc
+	atDiff bool // cancel during the diff (before helm applies anything), else during the upgrade
+	// ignoreCtx makes the diff return normally after the cancel, as the real one does: helm's
+	// dry-run render never reads the context.
+	ignoreCtx bool
+	upgrades  int
 }
 
 func (h *cancelHelm) Diff(ctx context.Context, r helmx.Release, o helmx.DiffOptions, w io.Writer) (bool, error) {
 	if h.atDiff {
 		(*h.cancel)()
-		return false, ctx.Err()
+		if !h.ignoreCtx {
+			return false, ctx.Err()
+		}
 	}
 	return h.stubHelm.Diff(ctx, r, o, w)
 }
@@ -498,19 +503,32 @@ func TestMenuCtrlCDuringAHelmUpgradeEndsTheMenu(t *testing.T) {
 			if !strings.Contains(errb.String(), "leaving the menu so nothing more is applied") || strings.Contains(m.a.Out.(*bytes.Buffer).String(), "Goodbye!") {
 				t.Fatalf("err %q", errb)
 			}
+			// the helm status / history advice comes from the subcommand's error, once (it was printed twice)
+			if n := strings.Count(errb.String(), "helm status"); n != 1 {
+				t.Fatalf("helm status advice printed %d times:\n%s", n, errb)
+			}
 		})
 	}
 }
 
-// Before helm starts applying (the diff, a prompt) Ctrl-C still returns to the menu.
+// Before helm starts applying (the diff, a prompt) Ctrl-C still returns to the menu. The real diff
+// ignores the context (ignoreCtx), so this also pins that the flow checks it before starting helm;
+// a diff that returns the cancellation itself was the easy case that hid the regression.
 func TestMenuCtrlCBeforeTheUpgradeReturnsToTheMenu(t *testing.T) {
-	h := &cancelHelm{atDiff: true}
-	m, prompt, errb := interruptRig(t, h, "argocd", "9.3.7", "Exit")
-	if code := m.Run(context.Background()); code != 0 {
-		t.Fatalf("exit %d; err %q", code, errb)
-	}
-	if h.upgrades != 0 || len(prompt.Asked) != 3 || !strings.Contains(errb.String(), "interrupted") {
-		t.Fatalf("upgrades %d asked %q err %q", h.upgrades, prompt.Asked, errb)
+	for name, ignore := range map[string]bool{"diff returns the cancel": false, "diff ignores the context": true} {
+		t.Run(name, func(t *testing.T) {
+			h := &cancelHelm{atDiff: true, ignoreCtx: ignore}
+			m, prompt, errb := interruptRig(t, h, "argocd", "9.3.7", "Exit")
+			if code := m.Run(context.Background()); code != 0 {
+				t.Fatalf("exit %d; err %q", code, errb)
+			}
+			if h.upgrades != 0 || len(prompt.Asked) != 3 || !strings.Contains(errb.String(), "interrupted") {
+				t.Fatalf("upgrades %d asked %q err %q", h.upgrades, prompt.Asked, errb)
+			}
+			if strings.Contains(errb.String(), "half-applied") || len(prompt.Paged) != 0 {
+				t.Fatalf("the upgrade went on after Ctrl-C in the diff: paged %d, err %q", len(prompt.Paged), errb)
+			}
+		})
 	}
 }
 

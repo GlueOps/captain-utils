@@ -54,7 +54,7 @@ type menu struct {
 // bash menu, where helm was a child process, nothing more may be sent to the cluster, and
 // helm's SDK keeps applying in the background until the process exits: returning to the item
 // list would let the operator start a second upgrade beside the first.
-var errApplying = errors.New("leaving the menu so nothing more is applied: the helm upgrade was interrupted after it started; check `helm status` / `helm history` on the release before running it again")
+var errApplying = errors.New("leaving the menu so nothing more is applied")
 
 // menuCmd is `captain-utils menu`, also what `captain_utils` with no arguments runs.
 func (a *App) menuCmd() *cobra.Command {
@@ -156,6 +156,11 @@ func (m *menu) Run(ctx context.Context) int {
 	} else if err != nil {
 		p.Error("%v", err)
 		return 1
+	}
+	if ctx.Err() != nil {
+		// a SIGTERM / SIGINT at a chooser backs out of it (ui.TTY) and lands here
+		p.Warn("interrupted")
+		return 130
 	}
 	fmt.Fprintln(m.a.Out, "Goodbye!")
 	return 0

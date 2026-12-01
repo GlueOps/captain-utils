@@ -190,8 +190,16 @@ func (a *App) Execute(ctx context.Context, args []string) int {
 		a.printer().Error("%v", err)
 		return 130
 	}
-	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
-		a.printer().Warn("interrupted")
+	if (ctx.Err() != nil && errors.Is(err, context.Canceled)) || errors.Is(err, ui.ErrInterrupted) {
+		// a flow that says what the interrupt left behind ("... re-run crds apply") keeps its words
+		if msg := err.Error(); msg != context.Canceled.Error() && !errors.Is(err, ui.ErrInterrupted) {
+			if !strings.HasPrefix(msg, "interrupted") {
+				msg = "interrupted: " + msg
+			}
+			a.printer().Warn("%s", msg)
+		} else {
+			a.printer().Warn("interrupted")
+		}
 		return 130
 	}
 	var ee *ExitError

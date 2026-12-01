@@ -44,7 +44,7 @@ func TestReadVersionsKeepsScalarsAsWritten(t *testing.T) {
 }
 
 func TestReadVersionsTrimsTrailingSpaceInName(t *testing.T) {
-	// nonprod.venus has "glueops_platform_helm_chart_version " with a trailing space
+	// a nonprod captain had "glueops_platform_helm_chart_version " with a trailing space
 	r := writeRepo(t, map[string]string{"VERSIONS/glueops.yaml": "versions:\n  - name: glueops_platform_helm_chart_version \n    version: v0.85.0\n"})
 	v, err := r.GlueOpsVersions()
 	if err != nil {

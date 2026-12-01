@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -20,6 +21,12 @@ import (
 
 // ErrNoTerminal is returned by a prompt that has no terminal to ask on.
 var ErrNoTerminal = errors.New("no terminal to ask on")
+
+// ErrInterrupted is returned by the pager when the operator presses Ctrl-C in it (or the process
+// gets SIGINT while it is open). The terminal is in raw mode then, so no signal cancels the
+// command's context: the CLI maps this error to exit 130 as it does a cancelled context, and the
+// flow stops without asking anything more. q and Esc, by contrast, mean "done reading".
+var ErrInterrupted = errors.New("interrupted")
 
 // ErrUsage marks a command line the flows cannot act on (a version that must be given
 // without a terminal, say). The CLI exits 2 for it, like any other usage error.
@@ -72,8 +79,15 @@ func (t *TTY) run(f huh.Field) error {
 	if !t.Interactive() {
 		return ErrNoTerminal
 	}
-	// gum choose/confirm/input backed out on Esc as well as Ctrl-C; huh's default is Ctrl-C only
-	return newForm(f).WithInput(t.In).WithOutput(t.Out).WithShowHelp(false).Run()
+	form := newForm(f).WithInput(t.In).WithOutput(t.Out).WithShowHelp(false)
+	err := form.Run()
+	// A SIGTERM (or SIGINT sent by kill) ends the form through bubbletea's quit message with no
+	// error and no answer, and a Select has already written the highlighted option into its
+	// value: that is not an answer, so report it as backed out, never as the highlighted option.
+	if err == nil && form.State != huh.StateCompleted {
+		return huh.ErrUserAborted
+	}
+	return err
 }
 
 // newForm is a one-field form with the prompter's key bindings: Esc backs out as well as Ctrl-C
@@ -141,8 +155,9 @@ func pathInput(title string, v *string) *huh.Input {
 	return in
 }
 
-// PathSuggestions completes the last element of a typed path to the
-// directories next to it.
+// PathSuggestions completes the last element of a typed path to the directories next to it.
+// Like read -e, several candidates complete to what they share first (alpha/ and alpine/ give
+// alp); the candidates themselves are offered once nothing more is shared.
 func PathSuggestions(typed string) []string {
 	expanded := expandHome(typed)
 	dir, prefix := filepath.Split(expanded)
@@ -153,16 +168,47 @@ func PathSuggestions(typed string) []string {
 	if err != nil {
 		return nil
 	}
-	var out []string
+	var names []string
 	for _, e := range entries {
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), prefix) || (strings.HasPrefix(e.Name(), ".") && !strings.HasPrefix(prefix, ".")) {
 			continue
 		}
-		// suggestions must extend what was typed, so keep its spelling (~ included)
-		out = append(out, typed[:len(typed)-len(prefix)]+e.Name()+"/")
+		names = append(names, e.Name())
 	}
-	sort.Strings(out)
+	sort.Strings(names)
+	// suggestions must extend what was typed, so keep its spelling (~ included). A bare ~ expands
+	// to a path whose last element is longer than what was typed: offer ~/ and nothing else.
+	if len(prefix) > len(typed) {
+		if typed == "~" {
+			return []string{"~/"}
+		}
+		return nil
+	}
+	base := typed[:len(typed)-len(prefix)]
+	if len(names) > 1 {
+		if common := commonPrefix(names); len(common) > len(prefix) {
+			return []string{base + common}
+		}
+	}
+	out := make([]string, len(names))
+	for i, n := range names {
+		out[i] = base + n + "/"
+	}
 	return out
+}
+
+// commonPrefix is the longest prefix every name shares, cut on a rune boundary.
+func commonPrefix(names []string) string {
+	common := []rune(names[0])
+	for _, n := range names[1:] {
+		r := []rune(n)
+		i := 0
+		for i < len(common) && i < len(r) && common[i] == r[i] {
+			i++
+		}
+		common = common[:i]
+	}
+	return string(common)
 }
 
 func expandHome(p string) string {
@@ -197,86 +243,130 @@ func CleanPath(p string) string {
 	return abs
 }
 
-// Pager shows content in a scrollable viewport (q, Esc or Ctrl-C to leave); long lines wrap,
-// lines are numbered and / searches (n and N for the next and previous match). Without a
-// terminal it prints content as is.
+// Pager shows content in a scrollable viewport (q or Esc when done reading; Ctrl-C returns
+// ErrInterrupted, as gum pager's exit 130 ended the bash menu); long lines wrap, lines are
+// numbered and / searches (n and N for the next and previous match). Without a terminal it
+// prints content as is.
 func (t *TTY) Pager(content string) error {
 	if !t.Interactive() || !IsTerminal(t.Out) {
 		_, err := io.WriteString(t.Out, content)
 		return err
 	}
-	_, err := tea.NewProgram(newPager(content), tea.WithInput(t.In), tea.WithOutput(t.Out), tea.WithAltScreen()).Run()
+	m, err := tea.NewProgram(newPager(content), tea.WithInput(t.In), tea.WithOutput(t.Out), tea.WithAltScreen()).Run()
+	if errors.Is(err, tea.ErrInterrupted) || (err == nil && m.(pager).interrupted) {
+		return ErrInterrupted
+	}
 	return err
 }
 
 // pager is the diff pager: gum pager's soft wrap, line numbers and / search. The content is
-// wrapped to the terminal width (ANSI colour is kept), so no part of a changed line is cut off.
+// wrapped to the terminal width, so no part of a changed line is cut off; a line's colour is
+// carried onto its wrapped rows, and a search matches the unwrapped line.
 type pager struct {
-	lines   []string // content, one entry per source line
+	lines   []string // content, one entry per source line (tabs expanded)
+	plain   []string // lines without ANSI codes, what a search matches
 	vp      viewport.Model
 	rows    []string // the wrapped, numbered rows the viewport shows
-	plain   []string // rows without ANSI codes, what a search matches
+	first   []int    // first[n] is the row source line n starts on
 	width   int
 	ready   bool
 	typing  bool // the search prompt is open
 	search  textinput.Model
 	query   string
-	matches []int // row indexes
+	matches []int // source line indexes
 	at      int   // index into matches
+	// interrupted is set by Ctrl-C: the operator wants out of the flow, not just out of the pager
+	interrupted bool
 }
 
 func newPager(content string) pager {
 	ti := textinput.New()
 	ti.Prompt = "/"
 	ti.CharLimit = 200
-	return pager{lines: strings.Split(strings.TrimSuffix(content, "\n"), "\n"), search: ti}
+	p := pager{search: ti}
+	for _, l := range strings.Split(strings.TrimSuffix(content, "\n"), "\n") {
+		// a tab's width depends on the column it lands in, which the wrapper cannot know once the
+		// gutter is in front: expand it, so a wrapped row is never wider than it was measured
+		l = strings.ReplaceAll(strings.TrimRight(l, "\r"), "\t", "    ")
+		p.lines = append(p.lines, l)
+		p.plain = append(p.plain, ansi.Strip(l))
+	}
+	return p
+}
+
+var sgr = regexp.MustCompile("\x1b\\[[0-9;]*m")
+
+// openSGR returns the colour sequences still in effect at the end of s (none after a reset).
+func openSGR(s string) string {
+	var open strings.Builder
+	for _, seq := range sgr.FindAllString(s, -1) {
+		if seq == "\x1b[0m" || seq == "\x1b[m" {
+			open.Reset()
+			continue
+		}
+		open.WriteString(seq)
+	}
+	return open.String()
 }
 
 // layout wraps every line to width and prefixes it with its number (blank on continuation rows).
+// A colour open at the end of a row is re-opened after the next row's gutter, so a wrapped red
+// line stays red to its end. The matches are source lines, so they survive a re-layout.
 func (p *pager) layout(width int) {
 	gutter := len(fmt.Sprint(len(p.lines)))
 	textW := width - gutter - 1
 	if textW < 10 {
 		textW = 10
 	}
-	p.rows, p.plain = p.rows[:0], p.plain[:0]
+	p.rows, p.first = p.rows[:0], p.first[:0]
 	for n, l := range p.lines {
-		wrapped := strings.Split(ansi.Wrap(strings.TrimRight(l, "\r"), textW, ""), "\n")
-		for k, w := range wrapped {
+		p.first = append(p.first, len(p.rows))
+		open := ""
+		for k, w := range strings.Split(ansi.Wrap(l, textW, ""), "\n") {
 			num := strings.Repeat(" ", gutter)
 			if k == 0 {
 				num = fmt.Sprintf("%*d", gutter, n+1)
 			}
-			p.rows = append(p.rows, "\x1b[2m"+num+"\x1b[0m "+w)
-			p.plain = append(p.plain, ansi.Strip(w))
+			row := "\x1b[2m" + num + "\x1b[0m " + open + w
+			if open = openSGR(open + w); open != "" {
+				row += "\x1b[0m" // the colour goes on after the next gutter, not over it
+			}
+			p.rows = append(p.rows, row)
 		}
 	}
 	p.width = width
 	p.vp.SetContent(strings.Join(p.rows, "\n"))
-	p.find(p.query, false)
 }
 
-// find lists the rows containing q (case-insensitive); jump moves to the first one at or below the top.
-func (p *pager) find(q string, jump bool) {
+// lineAt is the source line shown on row.
+func (p *pager) lineAt(row int) int {
+	return max(sort.Search(len(p.first), func(i int) bool { return p.first[i] > row })-1, 0)
+}
+
+// find lists the lines containing q (case-insensitive, matched on the unwrapped line, so a wrap
+// point does not hide a match) and moves to the first one at or below the top.
+func (p *pager) find(q string) {
 	p.query, p.matches, p.at = q, nil, 0
 	if q == "" {
 		return
 	}
 	lq := strings.ToLower(q)
-	for i, r := range p.plain {
-		if strings.Contains(strings.ToLower(r), lq) {
+	for i, l := range p.plain {
+		if strings.Contains(strings.ToLower(l), lq) {
 			p.matches = append(p.matches, i)
 		}
 	}
-	if jump && len(p.matches) > 0 {
-		for k, m := range p.matches {
-			if m >= p.vp.YOffset {
-				p.at = k
-				break
-			}
-		}
-		p.vp.SetYOffset(p.matches[p.at])
+	if len(p.matches) == 0 {
+		return
 	}
+	top := p.lineAt(p.vp.YOffset)
+	for k, m := range p.matches {
+		if m >= top {
+			p.at = k
+			break
+		}
+	}
+	p.vp.SetYOffset(p.first[p.matches[p.at]])
 }
 
 func (p *pager) step(delta int) {
@@ -284,7 +374,7 @@ func (p *pager) step(delta int) {
 		return
 	}
 	p.at = (p.at + delta + len(p.matches)) % len(p.matches)
-	p.vp.SetYOffset(p.matches[p.at])
+	p.vp.SetYOffset(p.first[p.matches[p.at]])
 }
 
 func (p pager) Init() tea.Cmd { return nil }
@@ -292,13 +382,16 @@ func (p pager) Init() tea.Cmd { return nil }
 func (p pager) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch m := msg.(type) {
 	case tea.WindowSizeMsg:
-		if !p.ready {
+		top := 0
+		if p.ready {
+			top = p.lineAt(p.vp.YOffset) // the same line stays on top through the re-wrap
+			p.vp.Width, p.vp.Height = m.Width, m.Height-1
+		} else {
 			p.vp = viewport.New(m.Width, m.Height-1)
 			p.ready = true
-		} else {
-			p.vp.Width, p.vp.Height = m.Width, m.Height-1
 		}
 		p.layout(m.Width)
+		p.vp.SetYOffset(p.first[top])
 		return p, nil
 	case tea.KeyMsg:
 		if p.typing {
@@ -306,7 +399,7 @@ func (p pager) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			case "enter":
 				p.typing = false
 				p.search.Blur()
-				p.find(p.search.Value(), true)
+				p.find(p.search.Value())
 				return p, nil
 			case "esc", "ctrl+c":
 				p.typing = false
@@ -318,7 +411,10 @@ func (p pager) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return p, cmd
 		}
 		switch m.String() {
-		case "q", "esc", "ctrl+c":
+		case "q", "esc":
+			return p, tea.Quit
+		case "ctrl+c":
+			p.interrupted = true
 			return p, tea.Quit
 		case "/":
 			p.typing = true
@@ -347,7 +443,7 @@ func (p pager) View() string {
 	if !p.ready {
 		return ""
 	}
-	status := fmt.Sprintf(" %3.f%%  ↑/↓ PgUp/PgDn scroll, / search, n/N next/previous match, q quits", p.vp.ScrollPercent()*100)
+	status := fmt.Sprintf(" %3.f%%  ↑/↓ PgUp/PgDn scroll, / search, n/N next/previous match, q quits, Ctrl-C aborts", p.vp.ScrollPercent()*100)
 	switch {
 	case p.typing:
 		status = p.search.View()

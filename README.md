@@ -87,19 +87,24 @@ pin (plus `custom` and `Back` where they exist).
 |---|---|
 | 0 | done, or nothing to do |
 | 1 | failed (including a partial `crds apply`); for `crds check`, drift |
-| 2 | usage error: unknown flag, subcommand or flag value (an unusable `--version` or `--wait-timeout` included), exclusive flags, a missing `--version` or a missing `--yes` without a terminal (for `crds check` any failure is also 2) |
-| 3 | a confirmation was declined: nothing was changed (`crds apply`, `platform upgrade`, `argocd upgrade`, `aws calico upgrade`) |
-| 130 | interrupted |
+| 2 | usage error: unknown flag, subcommand or flag value (an unusable `--version` or `--wait-timeout` included), exclusive flags, a missing `--version` or a missing `--yes` without a terminal (for `crds check` any failure is also 2, an unreachable cluster included: `error` says which) |
+| 3 | a confirmation was declined: nothing was changed (`crds apply`, `platform upgrade`, `argocd upgrade`, `aws calico upgrade`); Esc or Ctrl-C at the confirm counts as a no |
+| 130 | interrupted (Ctrl-C or SIGTERM, also in the diff pager and in `pods watch`); the text says what the interrupt left behind when that matters |
 
 `crds apply` ends with one result on stdout, `applied=N unchanged=N failed=N` plus a line per failed
 CRD, or with `-o json`: `{"version", "applied": [...], "unchanged": [...], "failed": [{"name", "error"}],
-"established": true|false, "error"}`. `applied` are CRDs applied with a content change, `unchanged` ones with none,
-`established` is true once the post-apply wait saw every bundle CRD Established. A declined or in-sync run
-applies nothing; `error` is set whenever the run did not finish (a failure, a usage error, a declined confirm), and
+"established": true|false, "error"}`. `applied` are CRDs applied with a content change, `unchanged` ones whose
+content already matched (applied with no change, or not applied because the run was declined or in sync),
+`established` is true once the post-apply wait saw every bundle CRD Established. A declined run applies nothing,
+and so does an in-sync run without `--yes` (at a terminal it asks whether to re-apply anyway, to refresh
+ownership and strip tracking metadata; without one it notes that it did not and exits 0); `error` is set whenever the run did not finish (a failure, a usage error, a declined confirm), and
 `applied` still lists what was applied when only the post-apply check failed. An interrupted apply (exit 130)
-lists in `applied` / `unchanged` the CRDs applied before the interrupt; the rest were not touched and are in no list. `error` is always there (`""` when
+lists in `applied` / `unchanged` the CRDs applied before the interrupt; the CRD in flight when the interrupt arrived
+is in `failed` (its error says `context canceled`) and may or may not have reached the cluster; the ones after it were
+not touched and are in no list. Re-running `crds apply` settles it. `error` is always there (`""` when
 the run finished), and `appliedCount` / `unchangedCount` count the lists; `--summary` (with `-o json`, exit 2 otherwise)
-leaves the CRD name lists out and keeps the counts and `failed`. The menu treats 3 as skipped, not as a failure.
+leaves the CRD name lists empty (`[]`, the keys stay) and keeps the counts and `failed`: with `--summary` read
+`appliedCount` / `unchangedCount`, not the list lengths. The menu treats 3 as skipped, not as a failure.
 
 `-o json` is also on `crds check`, `platform diff|upgrade`, `argocd diff|upgrade` and `aws calico upgrade`.
 Stdout is then one JSON object and nothing else (the plan, status and helm text go to stderr); exit
@@ -111,7 +116,8 @@ Lists are always `[]`, never `null`.
 
 - `crds check`: `{"version", "inSync", "total", "new", "changed", "differs": [...], "terminating": [...],
   "notEstablished": [...], "notOwned": [...], "notOnCluster", "trackedAnnotation": [...], "trackedLabel": [...],
-  "reasons": [...], "error"}` (`error` is `""` when the check ran; `--summary` leaves `differs` out). `inSync` is true
+  "reasons": [...], "error"}` (`error` is `""` when the check ran; `--summary` leaves `differs` empty, so read
+  `changed` / `new`, not its length). `inSync` is true
   exactly when the exit code is 0. `trackedAnnotation` / `trackedLabel` name the CRDs that carry ArgoCD's
   tracking-id annotation / instance label (`apply` strips them; an ArgoCD app prunes a CRD it tracks once it
   leaves the app's desired state). They do not change the exit code. When the check itself failed, `error` is set and the lists are empty.
@@ -125,7 +131,8 @@ Lists are always `[]`, never `null`.
   about 160 KB: `changed` and `diffLines` still say whether and how much changed. The diff text can also contain
   credentials: helm-diff redacts only `kind: Secret`, so ConfigMap data and the inline values of ArgoCD
   Applications print in full, here and in the diff shown on stderr before a confirm. Unattended runs that keep
-  their output should pass `--no-diff`.
+  their output should use `-o json --no-diff`; a text-mode `upgrade` always shows the diff (pager, or stderr
+  without a terminal), and a text-mode `diff` prints it on stdout.
 
 The `aws` main.tf commands edit `terraform/kubernetes/main.tf` and nothing else: review
 the diff, commit, and run tofu as usual. They also accept the old menu
@@ -174,8 +181,6 @@ lines to stderr.
   deletes the `aws-node` daemonset and installs. A first install (no `calico` release yet) has no
   diff to show: validating the render needs the chart's own CRDs, which only the install creates, so the
   diff is skipped with a note and the confirm says "install".
-- Helm release history is capped at 10 revisions, the helm CLI's default, so it is the same as with the helm
-  the bash menu ran. (Fixed in this PR: the port on `main` did not set the cap, and the SDK then keeps every revision.)
 - The `chosen version:` line goes to stderr with the other status lines, so `platform diff` / `argocd diff`
   print only the diff on stdout.
 - An empty diff says so instead of opening an empty pager.
@@ -206,7 +211,9 @@ lines to stderr.
 - `app_chart_preflight` stopped with Ctrl-C or SIGTERM says `Preflight interrupted: no verdict.` instead of
   reporting the exit code as a verdict.
 - The diff pager wraps long lines (nothing is cut at the terminal width), numbers the lines, and has `/`
-  search with `n` / `N`, as `gum pager` did. Tab accepts the path suggestion in the `custom` prompts, as
+  search with `n` / `N`, as `gum pager` did. `q` or Esc closes it and the confirm follows; Ctrl-C in it
+  aborts the step (exit 130 for a subcommand, back to the menu) without asking anything, where
+  `gum pager` exited 130 and ended the bash menu. Tab accepts the path suggestion in the `custom` prompts, as
   `read -e` did; Enter submits.
 - `crds` offers the pin, `custom` or `Back`, then a confirm. A declined confirm (exit 3) is shown as
   skipped; any other failure says the CRDs were not applied, or only partly (the result line above it
@@ -290,7 +297,9 @@ lines to stderr.
   `diff`. Exit codes are unchanged, and a failure still prints the object with `error` set.
 - `versions diff` accepts `-o text` (the table) like every other command; `table`, `csv` and `json` still work.
   An invalid `-o` value is a usage error (exit 2). With `-o json` it prints an array of rows, or on a failure
-  (exit 1) an object `{"error": "..."}`, as `pods list` does.
+  (exit 1) an object `{"error": "..."}`, as `pods list` does. A row whose cluster read failed (the cluster
+  unreachable, the release absent) has `"current": "N/A"` and `ok: false`, exit 0: a script must not read
+  `ok: false` as drift without checking `current`.
 - A command line cobra rejects before the command runs (an unknown flag, say) prints
   `{"error": "..."}` on stdout, exit 2, when `-o json` is on the line. Without `-o json` stdout stays empty.
 
@@ -303,9 +312,9 @@ Without a terminal every prompt fails fast with a hint, data goes to stdout and 
 | `versions diff`, `pods list`, `pods watch --once`, `crds check`, `platform diff`, `argocd diff` | no | `--version` or `--chart-dir` for the `crds`, `platform` and `argocd` ones |
 | `crds apply`, `platform upgrade`, `argocd upgrade` | yes | `--version` (or `--chart-dir`) and `--yes` |
 | `aws calico upgrade` | yes (deletes `aws-node`, installs calico) | `--yes` |
-| `aws eks-addons\|kubernetes\|nodepools` | edits `terraform/kubernetes/main.tf` in the captain repo (`--dry-run` to preview) | nothing |
+| `aws eks-addons\|kubernetes\|nodepools` | edits `terraform/kubernetes/main.tf` in the captain repo (`--dry-run` to preview) | nothing (`nodepools` reads the cluster's version: `--kubernetes-version` when it is not reachable) |
 
-`pods watch` never returns without `--once`; use `pods list` for a snapshot. The whole production flow
+`pods watch` never returns without `--once` (Ctrl-C ends it with 130); use `pods list` for a snapshot. The whole production flow
 without parsing text: `crds check --version V -o json`, `crds apply --version V --yes -o json`,
 `argocd diff` / `argocd upgrade --version V --yes -o json`, `crds apply` again, `platform diff` /
 `platform upgrade --version V --yes -o json`. Exit codes are in the table above.
@@ -313,7 +322,8 @@ without parsing text: `crds check --version V -o json`, `crds apply --version V 
 ### When a step fails or is interrupted
 
 - `crds apply` partly failed or was interrupted: the result names the CRDs that failed (`-o json`:
-  `failed`); CRDs after an interruption were not touched. Fix the cause and re-run `crds apply`; it is
+  `failed`). After an interruption the CRD in flight is in `failed` too and may or may not have been
+  applied; the CRDs after it were not touched. Fix the cause and re-run `crds apply`; it is
   idempotent, and `crds check` says what is still out of sync.
 - A helm upgrade failed (`"action": "failed"`): `helm status` / `helm history` on the release, then re-run the
   same command. The releases are `argocd` in `glueops-core`, `glueops-platform` in `glueops-core` and

@@ -152,7 +152,7 @@ terraform_module_version v0.50.0 v0.51.0 x
 }
 
 func TestCollectK3dCaptain(t *testing.T) {
-	// venus-like: no main.tf, no tfstate, cluster unreachable
+	// a k3d captain: no main.tf, no tfstate, cluster unreachable
 	r := repo(t, map[string]string{"VERSIONS/glueops.yaml": glueopsYAML, "VERSIONS/aws.yaml": awsYAML})
 	var notes []string
 	rows, err := Collect(context.Background(), r, fakeCluster{fail: true}, func(s string) { notes = append(notes, s) })

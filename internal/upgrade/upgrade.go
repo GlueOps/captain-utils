@@ -67,6 +67,11 @@ func (d *Deps) choose(title, flag string, options ...string) (string, error) {
 func (d *Deps) showDiff(ctx context.Context, r helmx.Release, diffOnly bool, out io.Writer) error {
 	var buf bytes.Buffer
 	d.Result.release(r)
+	// Helm's repo update and dry-run render never read the context: a Ctrl-C during them would
+	// otherwise go unnoticed until the upgrade, which then starts on a cancelled context.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	changed, err := d.Helm.Diff(ctx, r, helmx.DiffOptions{Color: d.Color}, &buf)
 	if err != nil {
 		return err
@@ -79,6 +84,10 @@ func (d *Deps) showDiff(ctx context.Context, r helmx.Release, diffOnly bool, out
 		if diffOnly {
 			d.Result.Action = ActionDiff
 		}
+	}
+	// the diff is recorded (a -o json result says what it found), but nothing is shown or asked
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	switch {
 	case d.Result != nil:
@@ -102,6 +111,9 @@ func (d *Deps) showDiff(ctx context.Context, r helmx.Release, diffOnly bool, out
 			return err
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d.P.Highlight("✅ Diff complete.")
 	return nil
 }
@@ -113,6 +125,12 @@ func (d *Deps) showDiff(ctx context.Context, r helmx.Release, diffOnly bool, out
 var ErrStillApplying = errors.New("interrupted after helm started applying the release: it may be half-applied (check helm status / helm history before re-running)")
 
 func (d *Deps) upgrade(ctx context.Context, r helmx.Release, out io.Writer) error {
+	// An interrupt that arrived before this point (a signal during a --yes run's diff, a SIGTERM
+	// while the pager or the confirm was on screen) must not start helm at all: once started, the
+	// SDK keeps applying (see ErrStillApplying).
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d.P.Highlight("The following commands will be executed:")
 	d.P.Note("+ %s", r.Command())
 	d.Result.release(r)

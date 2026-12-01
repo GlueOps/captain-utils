@@ -121,5 +121,9 @@ func Collect(ctx context.Context, repo captain.Repo, cl Cluster, note func(strin
 	} else {
 		note("no " + repo.MainTF() + ": terraform and node pool rows left out")
 	}
+	// the cluster reads above report a cancelled context as N/A: that is an interrupt, not a table
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return rows, nil
 }

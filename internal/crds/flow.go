@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"time"
 
@@ -401,6 +402,9 @@ func ApplyResult(ctx context.Context, d *Deps, o Options) (*Result, error) {
 				d.P.Plain("   the type disappears when deletion completes — re-run once it clears, or answer yes to wait and recreate it")
 				return res, errors.New("terminating CRDs not applied")
 			}
+			if !d.Prompt.Interactive() {
+				d.P.Note("not re-applied: nothing differs, and only --yes re-applies an in-sync bundle (to refresh ownership or strip tracking metadata)")
+			}
 			d.P.Info("✅ platform-crds %s — %s in sync, nothing applied", v, strings.Replace(b.scope(), " — profiles not enabled on this cluster are excluded", "", 1))
 			res.Unchanged = append(res.Unchanged, sortedCopy(b.names)...)
 			return res, nil
@@ -427,6 +431,7 @@ func ApplyResult(ctx context.Context, d *Deps, o Options) (*Result, error) {
 	}
 	done, failed := d.doApply(ctx, b, c)
 	res.Failed = append(res.Failed, failed...)
+	sort.Slice(res.Failed, func(i, j int) bool { return res.Failed[i].Name < res.Failed[j].Name })
 	if err := ctx.Err(); err != nil {
 		// CRDs after the break were not touched: settle only the ones that applied before it, and
 		// keep the cancellation visible to Execute (exit 130) rather than flattening it to text
@@ -438,6 +443,9 @@ func ApplyResult(ctx context.Context, d *Deps, o Options) (*Result, error) {
 		return res, fmt.Errorf("CRD apply failed (%d of %d): %s", len(failed), b.total(), failureText(failed))
 	}
 	if err := d.Cluster.WaitCRDsEstablished(ctx, sortedCopy(b.names), d.wait()); err != nil {
+		if ctx.Err() != nil {
+			return res, fmt.Errorf("interrupted while waiting for the CRDs to become Established (they were applied; run crds check): %w", err)
+		}
 		return res, fmt.Errorf("some CRDs did not become Established: %w", err)
 	}
 	post, err := readLive(ctx, d.Cluster, b)

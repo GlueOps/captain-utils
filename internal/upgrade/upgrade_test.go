@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,6 +25,9 @@ type fakeHelm struct {
 	upErr     error
 	updateErr error
 	absent    bool // the release is not installed yet
+	// cancelInDiff, when set, is Ctrl-C arriving while helm renders the diff: helm's dry-run never
+	// reads the context, so the diff still returns normally.
+	cancelInDiff context.CancelFunc
 }
 
 func (f *fakeHelm) RepoUpdate(_ context.Context, names ...string) error {
@@ -37,6 +41,9 @@ func (f *fakeHelm) RepoAdd(name, url string) error {
 func (f *fakeHelm) Diff(_ context.Context, r helmx.Release, _ helmx.DiffOptions, w io.Writer) (bool, error) {
 	f.calls = append(f.calls, "diff "+strings.TrimPrefix(r.Command(), "helm upgrade --install "))
 	fmt.Fprintln(w, "glueops-core, x, ConfigMap (v1) has changed:")
+	if f.cancelInDiff != nil {
+		f.cancelInDiff()
+	}
 	return f.changed, f.diffErr
 }
 func (f *fakeHelm) ReleaseExists(context.Context, helmx.Release) (bool, error) {
@@ -425,3 +432,104 @@ func TestCalicoNoTerminalWithYesPrintsTheDiffThenApplies(t *testing.T) {
 type noTTY struct{ *ui.Script }
 
 func (noTTY) Interactive() bool { return false }
+
+// upgradeFlows are the three helm flows, each pinned so no chooser comes up.
+var upgradeFlows = []struct {
+	name string
+	run  func(ctx context.Context, h *harness) error
+}{
+	{"platform", func(ctx context.Context, h *harness) error {
+		return Platform(ctx, h.d, PlatformOptions{Version: "v0.85.0"}, h.out)
+	}},
+	{"argocd", func(ctx context.Context, h *harness) error {
+		return Argocd(ctx, h.d, ArgocdOptions{Version: "9.3.7"}, h.out)
+	}},
+	{"calico", func(ctx context.Context, h *harness) error { return Calico(ctx, h.d, h.out) }},
+}
+
+// wantNothingStarted checks that an interrupted flow asked nothing more, started no helm upgrade and
+// deleted nothing, and reported the interrupt (exit 130).
+func wantNothingStarted(t *testing.T, h *harness, err error) {
+	t.Helper()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v, want it to wrap context.Canceled", err)
+	}
+	for _, call := range slices.Concat(h.helm.calls, h.kube.calls) {
+		if strings.HasPrefix(call, "upgrade ") || strings.HasPrefix(call, "delete ") {
+			t.Fatalf("%q ran after the interrupt (helm %v kube %v)", call, h.helm.calls, h.kube.calls)
+		}
+	}
+	if len(h.prompt.Paged) != 0 {
+		t.Fatalf("the pager came up after the interrupt")
+	}
+}
+
+// Regression: Ctrl-C while the diff renders was ignored. Helm's dry-run never reads the context, so
+// the pager and the confirm still came up and a yes (or --yes) started the upgrade on a cancelled
+// context, which the menu then reported as "may be half-applied". The flow must look at the
+// context itself after the diff, before it asks and before it starts helm.
+func TestCtrlCDuringTheDiffStartsNoUpgrade(t *testing.T) {
+	for _, f := range upgradeFlows {
+		t.Run(f.name, func(t *testing.T) {
+			h := newHarness(t, nil, "yes")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h.helm.cancelInDiff = cancel
+			err := f.run(ctx, h)
+			wantNothingStarted(t, h, err)
+			if len(h.prompt.Asked) != 0 {
+				t.Fatalf("asked %q after the interrupt", h.prompt.Asked)
+			}
+		})
+	}
+}
+
+// Ctrl-C while the diff renders, with --yes (no prompt to interrupt): still no upgrade.
+func TestCtrlCDuringTheDiffWithYesStartsNoUpgrade(t *testing.T) {
+	for _, f := range upgradeFlows {
+		t.Run(f.name, func(t *testing.T) {
+			h := newHarness(t, nil)
+			h.d.Yes = true
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h.helm.cancelInDiff = cancel
+			wantNothingStarted(t, h, f.run(ctx, h))
+		})
+	}
+}
+
+// cancelOnConfirm is a signal (SIGTERM, or SIGINT sent by kill: at a terminal Ctrl-C in the confirm
+// is a key that declines) arriving while the confirm is on screen; the scripted answer still comes back.
+type cancelOnConfirm struct {
+	*ui.Script
+	cancel context.CancelFunc
+}
+
+func (c cancelOnConfirm) Confirm(title string) (bool, error) {
+	c.cancel()
+	return c.Script.Confirm(title)
+}
+
+// A signal at the confirm, answered yes: no helm upgrade starts, and calico deletes no aws-node.
+func TestCtrlCAtTheConfirmStartsNoUpgrade(t *testing.T) {
+	for _, f := range upgradeFlows {
+		t.Run(f.name, func(t *testing.T) {
+			h := newHarness(t, nil, "yes")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h.d.Prompt = cancelOnConfirm{h.prompt, cancel}
+			err := f.run(ctx, h)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("err %v, want it to wrap context.Canceled", err)
+			}
+			for _, call := range append(h.helm.calls, h.kube.calls...) {
+				if strings.HasPrefix(call, "upgrade ") || strings.HasPrefix(call, "delete ") {
+					t.Fatalf("%q ran after the interrupt", call)
+				}
+			}
+			if len(h.prompt.Asked) != 1 {
+				t.Fatalf("asked %q, want the one confirm", h.prompt.Asked)
+			}
+		})
+	}
+}

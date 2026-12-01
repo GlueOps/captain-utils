@@ -59,6 +59,8 @@ type fakeCluster struct {
 	applyFail  map[string]error
 	estErr     error
 	afterApply func(f *fakeCluster, name string)
+	// beforeApply runs before a real apply (and before applyFail is consulted)
+	beforeApply func(f *fakeCluster, name string)
 	// afterList runs after each ListCRDs (to change the cluster between reads)
 	afterList func(f *fakeCluster, n int)
 	lists     int
@@ -118,6 +120,9 @@ func (f *fakeCluster) Apply(_ context.Context, obj *unstructured.Unstructured, o
 	}
 	if o.DryRun {
 		return m, nil
+	}
+	if f.beforeApply != nil {
+		f.beforeApply(f, obj.GetName())
 	}
 	if err := f.applyFail[obj.GetName()]; err != nil {
 		return nil, err
@@ -703,6 +708,34 @@ func TestInterruptedApplyListsWhatItApplied(t *testing.T) {
 	}
 	if len(res.Applied) != 1 || res.Applied[0] != "a.x.io" || len(res.Unchanged) != 0 || len(res.Failed) != 0 || res.Established {
 		t.Fatalf("result %+v", res)
+	}
+}
+
+// Ctrl-C while a CRD's apply is in flight: the client returns "context canceled" for it, so it lands
+// in failed (it may or may not have reached the server), the CRDs before it are listed as applied,
+// the ones after it are untouched, and the run exits 130. README "Exit codes" documents this shape.
+func TestInterruptedApplyListsTheCRDInFlightAsFailed(t *testing.T) {
+	h := newHarness(t, nil, true, "yes")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.cl.applyFail = map[string]error{"b.x.io": fmt.Errorf("patch: %w", context.Canceled)}
+	h.cl.beforeApply = func(_ *fakeCluster, name string) {
+		if name == "b.x.io" {
+			cancel()
+		}
+	}
+	res, err := ApplyResult(ctx, h.d, Options{Version: "v0.1.6"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err %v, want it to wrap context.Canceled (exit 130)", err)
+	}
+	if got := strings.Join(h.cl.calls, "|"); got != "apply a.x.io" {
+		t.Fatalf("calls %s", got)
+	}
+	if len(res.Applied) != 1 || res.Applied[0] != "a.x.io" || len(res.Unchanged) != 0 || res.Established {
+		t.Fatalf("result %+v", res)
+	}
+	if len(res.Failed) != 1 || res.Failed[0].Name != "b.x.io" || !strings.Contains(res.Failed[0].Error, "context canceled") {
+		t.Fatalf("failed %+v, want the CRD in flight with its cancellation", res.Failed)
 	}
 }
 

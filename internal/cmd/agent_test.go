@@ -21,7 +21,7 @@ func TestAWSKubernetesJSON(t *testing.T) {
 	}
 	if code != 0 || !res.Changed || !res.DryRun || res.Written || len(res.Changes) != 1 ||
 		res.Changes[0].Key != "eks_version" || res.Changes[0].Old != "1.33" || res.Changes[0].New != "1.34" ||
-		!strings.Contains(res.Diff, `+  eks_version        = "1.34"`) || res.Error != "" {
+		!strings.Contains(res.Diff, `+  eks_version        = "1.34"`) || res.Error != "" || !strings.Contains(out, `"error": ""`) {
 		t.Fatalf("exit %d %+v", code, res)
 	}
 	if b, _ := os.ReadFile(tf); strings.Contains(string(b), `"1.34"`) {

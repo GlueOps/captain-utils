@@ -52,6 +52,31 @@ func runCLI(t *testing.T, dir string, answers []string, tty bool, args ...string
 	return code, out, errs, up
 }
 
+// interruptedPager is a Script whose pager the operator leaves with Ctrl-C.
+type interruptedPager struct{ ui.Script }
+
+func (p *interruptedPager) Pager(string) error { return ui.ErrInterrupted }
+
+// Ctrl-C in the diff pager aborts the step: exit 130, no confirm, no upgrade (regression: it acted
+// as q, and the "Apply upgrade" confirm came up right after the operator tried to abort).
+func TestCtrlCInThePagerAbortsWithoutAsking(t *testing.T) {
+	dir := fullCaptain(t)
+	for _, args := range [][]string{
+		{"platform", "upgrade", "--version", "v0.85.0"},
+		{"argocd", "upgrade", "--version", "9.3.7"},
+	} {
+		var up bool
+		prompt := &interruptedPager{ui.Script{Answers: []string{"yes"}}}
+		code, _, errs := runWith(t, func(a *App) {
+			a.NewHelm = func(string) upgrade.Helm { return stubHelm{upgraded: &up} }
+			a.Prompt = prompt
+		}, append([]string{"--captain-dir", dir}, args...)...)
+		if code != 130 || up || len(prompt.Asked) != 0 || !strings.Contains(errs, "interrupted") {
+			t.Fatalf("%v: exit %d upgraded %v asked %q err %q", args, code, up, prompt.Asked, errs)
+		}
+	}
+}
+
 // Usage errors are exit 2 for every command, never 1: crds check's 1 means drift, so a gate
 // would read a bad command line as drift and go on to apply.
 func TestUsageErrorsExit2(t *testing.T) {
@@ -173,5 +198,56 @@ func TestInterruptAndFailureStayOutOfTheUsageCode(t *testing.T) {
 	a.Prompt = &ui.Script{}
 	if code := a.Execute(context.Background(), []string{"--captain-dir", t.TempDir(), "versions", "diff"}); code != 1 {
 		t.Fatalf("%d %q", code, errb.String())
+	}
+}
+
+// An interrupt exits 130 for the read-only commands too (regression: pods list in text mode, pods watch
+// and versions diff returned 0, with a table or nothing on stdout, when their context was cancelled).
+func TestInterruptedReadOnlyCommandsExit130(t *testing.T) {
+	dir := fullCaptain(t)
+	for _, args := range [][]string{{"pods", "list"}, {"pods", "watch"}, {"versions", "diff"}, {"versions", "diff", "-o", "json"}} {
+		var out, errb bytes.Buffer
+		a := NewApp("v0.0.0-test", "abc", &out, &errb)
+		a.NewCluster = func(string) (Cluster, error) { return fakeCluster{}, nil }
+		a.Prompt = &noTerminal{}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if code := a.Execute(ctx, append([]string{"--captain-dir", dir}, args...)); code != 130 || !strings.Contains(errb.String(), "interrupted") {
+			t.Fatalf("%v: exit %d out %q err %q", args, code, out.String(), errb.String())
+		}
+	}
+}
+
+// The -o json shape of an interrupted upgrade, as README "Exit codes" documents it: once helm has
+// started, action "failed" and an error saying the release may be half-applied; interrupted during
+// the diff, action "none" with "context canceled", and changed set because the diff did run.
+func TestInterruptedUpgradeJSON(t *testing.T) {
+	dir := fullCaptain(t)
+	for name, tc := range map[string]struct {
+		atDiff  bool
+		action  string
+		wantErr string
+	}{
+		"during helm": {false, upgrade.ActionFailed, "half-applied"},
+		"during diff": {true, "none", "context canceled"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, errb bytes.Buffer
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			h := &cancelHelm{atDiff: tc.atDiff, ignoreCtx: true}
+			h.cancel = &cancel
+			a := NewApp("v0.0.0-test", "abc", &out, &errb)
+			a.NewHelm = func(string) upgrade.Helm { return h }
+			a.Prompt = &noTerminal{}
+			code := a.Execute(ctx, []string{"--captain-dir", dir, "platform", "upgrade", "--version", "v0.85.0", "--yes", "-o", "json"})
+			var res upgrade.Result
+			if err := json.Unmarshal(out.Bytes(), &res); err != nil {
+				t.Fatalf("stdout is not JSON: %v %q", err, out.String())
+			}
+			if code != 130 || res.Action != tc.action || !strings.Contains(res.Error, tc.wantErr) || res.Changed == nil || !*res.Changed {
+				t.Fatalf("exit %d result %+v err %q", code, res, errb.String())
+			}
+		})
 	}
 }

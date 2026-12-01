@@ -84,7 +84,7 @@ func (a *App) runFlow(output string, noDiff, diffOnly bool, flow func(d *upgrade
 }
 
 func addOutputFlag(c *cobra.Command, output *string, noDiff *bool) *cobra.Command {
-	c.Flags().StringVarP(output, "output", "o", "text", "result format: text or json (stdout is then only the JSON: {release, namespace, chart, version, action, changed, diff, diffLines, status, revision, notes, warnings, error}; see README \"Exit codes\")")
+	c.Flags().StringVarP(output, "output", "o", "text", "result format: text or json (stdout is then only the JSON; README \"Exit codes\" lists its keys)")
 	c.Flags().BoolVar(noDiff, "no-diff", false, "with -o json: leave the helm diff text out of the result (changed and diffLines still say whether and how much it changed)")
 	return c
 }
@@ -262,7 +262,7 @@ func (a *App) watchPods(ctx context.Context, cl Cluster, interval time.Duration,
 		now := time.Now()
 		rows, err := cl.Pods(ctx, now)
 		if ctx.Err() != nil {
-			return nil
+			return ctx.Err() // interrupted (exit 130; the menu prints "interrupted" and goes on)
 		}
 		if clear {
 			fmt.Fprint(a.Out, "\033[H\033[2J")
@@ -274,7 +274,7 @@ func (a *App) watchPods(ctx context.Context, cl Cluster, interval time.Duration,
 			if once {
 				return err // a snapshot's failure is stderr's (Execute prints it), not stdout's
 			}
-			fmt.Fprintf(a.Out, "%v\n", err)
+			a.p.Error("%v", err)
 		} else {
 			fmt.Fprintln(a.Out, kube.PodHeader)
 			for _, r := range rows {
@@ -288,7 +288,7 @@ func (a *App) watchPods(ctx context.Context, cl Cluster, interval time.Duration,
 		}
 		select {
 		case <-ctx.Done():
-			return nil
+			return ctx.Err()
 		case <-time.After(interval):
 		}
 	}

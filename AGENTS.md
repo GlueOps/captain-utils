@@ -20,7 +20,10 @@ the phase table.
 - `internal/versions`: the current-vs-planned rows.
 - `internal/ui`: output and prompts. Data to stdout, status to stderr; colour only on a terminal.
   `Prompter` (huh forms, bubbles pager) with `Script` for tests. `ui.Confirm` is the one confirm path
-  every mutating flow uses (it honours `--yes` and fails fast without a terminal).
+  every mutating flow uses (it honours `--yes` and fails fast without a terminal). The one exception
+  is the in-sync `crds apply` re-apply prompt (`internal/crds/flow.go`): it asks only at a terminal
+  and without one it notes that it did not re-apply and exits 0, because nothing differs (unless bundle
+  CRDs are terminating, which is an error).
 - `internal/helmx`: Helm SDK: repo update/add, the helm-diff-equivalent diff, `upgrade --install`.
 - `internal/upgrade`: the platform / argocd / calico flows, behind interfaces (`Helm`, `Kube`) so
   tests script them; tests are named after the bash scenarios they replace.
@@ -43,8 +46,10 @@ There is no dev mode: no `--env`, no dev menu. Everything runs the way productio
   files in the captain repo print a diff and support `--dry-run`.
 - VERSIONS files are read with yaml.v3 into strings so `1.30` stays `1.30`.
 - Exit codes: 0 done or nothing to do, 1 failed (`crds check`: drift), 2 usage error (anything
-  cobra rejects before a command runs, or `ui.ErrUsage`), 3 declined (`ui.ErrDeclined`), 130
-  interrupted (Ctrl-C or SIGTERM: an error wrapping `context.Canceled`). Flows return those
+  cobra rejects before a command runs, or `ui.ErrUsage`; `crds check` also uses 2 for any failure, so
+  its 1 stays unambiguous), 3 declined (`ui.ErrDeclined`), 130
+  interrupted (Ctrl-C or SIGTERM: an error wrapping `context.Canceled`, or `ui.ErrInterrupted` from
+  Ctrl-C in the pager, where the terminal is in raw mode and no signal is raised). Flows return those
   sentinels; `Execute` maps them.
 - Only the explicit `--yes` / `-y` flag approves a confirmation: no environment variable
   (`CAPTAIN_UTILS_YES`, `CRDS_AUTO_CONFIRM`) may.

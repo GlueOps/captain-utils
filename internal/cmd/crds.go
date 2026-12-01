@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strconv"
@@ -134,6 +135,12 @@ orphans the custom resources of a terminating CRD.`,
 				return nil
 			case errors.Is(err, crds.ErrDrift):
 				return &ExitError{Code: 1, Silent: true}
+			case cmd.Context().Err() != nil:
+				// interrupted (exit 130), whatever error text the read that was cut short produced
+				if !errors.Is(err, context.Canceled) {
+					err = fmt.Errorf("%w: %w", err, context.Canceled)
+				}
+				return err
 			}
 			return &ExitError{Code: 2, Err: err}
 		},
@@ -145,11 +152,10 @@ orphans the custom resources of a terminating CRD.`,
 		Long: `Diff, confirm, strip ArgoCD tracking, server-side apply, wait Established.
 
 It ends with one result on stdout: "applied=N unchanged=N failed=N" (plus a line per
-failed CRD), or with -o json {version, applied, unchanged, failed: [{name, error}],
-established, appliedCount, unchangedCount, error} (README "Exit codes" has what each key
-means). With -o json the plan and diff go to stderr, so stdout is only the JSON.
+failed CRD), or with -o json one object (README "Exit codes" lists its keys and what
+each means). With -o json the plan and diff go to stderr, so stdout is only the JSON.
 A declined confirm exits 3; a partial failure exits 1 with the failed CRDs in the result;
-an interrupt exits 130 and lists only what applied before it.`,
+an interrupt exits 130 and lists what applied before it (the CRD in flight is in failed).`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if err := checkFormat(output); err != nil {
@@ -187,7 +193,7 @@ an interrupt exits 130 and lists only what applied before it.`,
 		},
 	})
 	applyCmd.Flags().StringVarP(&output, "output", "o", "text", "result format: text or json")
-	checkCmd.Flags().StringVarP(&checkOutput, "output", "o", "text", "result format: text or json ({version, inSync, total, new, changed, differs, terminating, notEstablished, notOwned, notOnCluster, trackedAnnotation, trackedLabel, reasons, error}; stdout is only the JSON; see README \"Exit codes\")")
+	checkCmd.Flags().StringVarP(&checkOutput, "output", "o", "text", "result format: text or json (stdout is then only the JSON; README \"Exit codes\" lists its keys)")
 	checkCmd.Flags().BoolVar(&summary, "summary", false, "with -o json: leave the differs list out (the counts and the other findings stay)")
 	applyCmd.Flags().BoolVar(&summary, "summary", false, "with -o json: leave the applied and unchanged lists out (their counts, failed and error stay)")
 	c.AddCommand(add(checkCmd), applyCmd)

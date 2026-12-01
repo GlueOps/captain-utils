@@ -30,7 +30,7 @@ calico upgrade replaces the EKS VPC CNI with calico on the cluster.`,
 	var output string
 	dry := func(cmd *cobra.Command) *cobra.Command {
 		cmd.Flags().BoolVar(&dryRun, "dry-run", false, "print the diff, do not write main.tf")
-		cmd.Flags().StringVarP(&output, "output", "o", "text", "result format: text or json (stdout is then only the JSON: {file, dryRun, changed, written, changes, diff, error})")
+		cmd.Flags().StringVarP(&output, "output", "o", "text", "result format: text or json (stdout is then only the JSON; README \"Agent use\" lists its keys)")
 		return cmd
 	}
 
@@ -183,7 +183,7 @@ type awsResult struct {
 	Written bool        `json:"written"`
 	Changes []awsChange `json:"changes"`
 	Diff    string      `json:"diff"`
-	Error   string      `json:"error,omitempty"`
+	Error   string      `json:"error"` // always present, "" on success, like the other results
 }
 
 type awsChange struct {

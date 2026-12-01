@@ -61,6 +61,10 @@ func Calico(ctx context.Context, d *Deps, out io.Writer) error {
 	if err := d.confirm("Remove the aws-node daemonset (kube-system) and apply this calico " + version + " " + verb + "?"); err != nil {
 		return err
 	}
+	// an interrupt that arrived before this point must delete nothing
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d.P.Alert("Removing eks daemonset")
 	d.P.Note("+ kubectl delete daemonset -n kube-system aws-node")
 	switch deleted, err := d.Kube.DeleteDaemonSet(ctx, "kube-system", "aws-node"); {
@@ -71,6 +75,10 @@ func Calico(ctx context.Context, d *Deps, out io.Writer) error {
 		d.P.Plain(`daemonset.apps "aws-node" deleted`)
 	default:
 		d.P.Note("no aws-node daemonset in kube-system (already removed)")
+	}
+	// an interrupt during the delete leaves the daemonset in an unknown state and calico untouched
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("interrupted while deleting daemonset kube-system/aws-node (check `kubectl get ds -n kube-system aws-node`; calico was not touched): %w", err)
 	}
 	d.P.Alert("Deploying calico helm chart %s", version)
 	if err := d.upgrade(ctx, r, out); err != nil {
