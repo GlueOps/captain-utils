@@ -238,6 +238,7 @@ func TestInterruptedUpgradeJSON(t *testing.T) {
 			h := &cancelHelm{atDiff: tc.atDiff, ignoreCtx: true}
 			h.cancel = &cancel
 			a := NewApp("v0.0.0-test", "abc", &out, &errb)
+			a.NewCluster = func(string) (Cluster, error) { return fakeCluster{}, nil }
 			a.NewHelm = func(string) upgrade.Helm { return h }
 			a.Prompt = &noTerminal{}
 			code := a.Execute(ctx, []string{"--captain-dir", dir, "platform", "upgrade", "--version", "v0.85.0", "--yes", "-o", "json"})
