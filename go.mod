@@ -1,6 +1,6 @@
 module github.com/glueops/captain-utils
 
-go 1.26.11
+go 1.27
 
 require (
 	github.com/charmbracelet/bubbles v1.0.0
@@ -22,6 +22,7 @@ require (
 	k8s.io/apimachinery v0.37.1
 	k8s.io/client-go v0.37.1
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2
+	sigs.k8s.io/structured-merge-diff/v7 v7.0.1
 )
 
 require (
